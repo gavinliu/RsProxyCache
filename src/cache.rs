@@ -652,7 +652,13 @@ impl Cache {
         version: Arc<CacheVersion>,
         span: Range<u64>,
     ) -> Option<IntervalWriter> {
-        let chunk_size = if version.metadata.etag.is_some() {
+        let size = version.metadata.size;
+        let chunk_size = if span == (0..size) && size <= self.capacity && size > self.capacity / 2 {
+            // A complete 206 already contains the entire representation.
+            // Stage it once when the cache cannot hold fragments plus a
+            // second full copy for publication.
+            size
+        } else if version.metadata.etag.is_some() {
             self.capacity.min(1024 * 1024)
         } else {
             span.end - span.start

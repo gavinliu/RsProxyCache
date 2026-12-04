@@ -69,6 +69,7 @@ enum BodyWriter {
 enum Prepared {
     Parts(Vec<Part>),
     Failure(Response<Body>),
+    CappedGap,
     Retry,
 }
 
@@ -105,6 +106,7 @@ struct GapKey {
 enum GapOutcome {
     Ready,
     Retry,
+    Capped,
     Failed(StatusCode),
 }
 
@@ -309,6 +311,7 @@ impl Playback {
             return relay_headers(origin.status(), origin.headers(), empty());
         }
 
+        let mut without_range = false;
         if let Some(metadata) = &previous
             && !bypass_cache
         {
@@ -325,6 +328,12 @@ impl Playback {
                         return media_response(requested, span, metadata, body);
                     }
                     Prepared::Failure(response) => return Ok(response),
+                    Prepared::CappedGap if matches!(requested, Requested::Whole) => {
+                        // No response bytes have been sent. Discard the mixed
+                        // plan and fetch a complete representation from scratch.
+                        without_range = true;
+                    }
+                    Prepared::CappedGap => anyhow::bail!("unexpected origin byte range"),
                     Prepared::Retry => {}
                 }
             } else if matches!(requested, Requested::Suffix(0)) {
@@ -333,21 +342,37 @@ impl Playback {
         }
 
         tracing::debug!("cache miss");
+        let upstream = requested.upstream();
         let mut origin = self
             .origin
-            .fetch(source, Method::GET, Some(&requested.upstream()))
+            .fetch(
+                source,
+                Method::GET,
+                (!without_range).then_some(upstream.as_str()),
+            )
             .await?;
-        if matches!(requested, Requested::Whole)
-            && origin.status() == StatusCode::RANGE_NOT_SATISFIABLE
-        {
+        let retry_without_range = !without_range
+            && matches!(requested, Requested::Whole)
+            && match origin.status() {
+                StatusCode::RANGE_NOT_SATISFIABLE => true,
+                StatusCode::PARTIAL_CONTENT => {
+                    let (span, metadata) = partial_metadata(&origin)?;
+                    // Some redirect targets cap bytes=0-. Do not stitch this
+                    // response to another target or return it as a whole body.
+                    span.start == 0 && span.end < metadata.size
+                }
+                _ => false,
+            };
+        if retry_without_range {
             origin = self.origin.fetch(source, Method::GET, None).await?;
+            without_range = true;
         }
 
         if resource.is_none()
             && hls::playlist_type(origin.headers())
             && origin.status().is_success()
         {
-            if origin.status() == StatusCode::PARTIAL_CONTENT {
+            if !without_range && origin.status() == StatusCode::PARTIAL_CONTENT {
                 // A source can cap an open-ended Range response. Fetch the complete manifest.
                 let (span, metadata) = partial_metadata(&origin)?;
                 if span != (0..metadata.size) {
@@ -643,6 +668,7 @@ impl Playback {
                                     )));
                                 }
                                 GapOutcome::Retry => return Ok(Prepared::Retry),
+                                GapOutcome::Capped => return Ok(Prepared::CappedGap),
                                 GapOutcome::Ready => {}
                             }
                             pending.push_front(Piece::Missing(span));
@@ -679,6 +705,10 @@ impl Playback {
                         tracing::info!("origin representation changed");
                         self.cache.invalidate(version);
                         return Ok(Prepared::Retry);
+                    }
+                    if actual_span.start == span.start && actual_span.end < span.end {
+                        flight.finish(GapOutcome::Capped);
+                        return Ok(Prepared::CappedGap);
                     }
                     if actual_span != span {
                         flight.finish(GapOutcome::Failed(StatusCode::BAD_GATEWAY));
