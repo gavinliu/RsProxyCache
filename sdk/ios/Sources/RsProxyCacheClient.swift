@@ -114,6 +114,19 @@ public let RsProxyCacheErrorDomain = "cn.gavinliu.rsproxycache"
         logs.clear(completion) { rpc_clear_log_callback($0, $1) }
     }
 
+    /// Clears the specified scope after closing the proxy. Run on a background queue.
+    public func clearAllCache(directory: String, cacheScope: String? = nil) throws {
+        guard !directory.utf8.contains(0), cacheScope?.utf8.contains(0) != true else {
+            throw proxyError("Invalid cache directory or scope")
+        }
+        let result = directory.withCString { directory in
+            withOptionalCString(cacheScope) { scope in
+                rpc_clear_all_cache(directory, scope)
+            }
+        }
+        if let message = takeString(result) { throw proxyError(message) }
+    }
+
     public func close() {
         rpc_close()
     }

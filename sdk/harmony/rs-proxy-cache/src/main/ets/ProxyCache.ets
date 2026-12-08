@@ -66,6 +66,14 @@ export class ProxyCache {
     rpc.close();
   }
 
+  /** Clears the specified scope after closing the proxy. Call off the UI thread. */
+  static clearAllCache(cacheDirectory: string, cacheScope?: string): void {
+    const error: string | null = rpc.clearAllCache(cacheDirectory, cacheScope ?? '');
+    if (error !== null) {
+      throw new Error(error);
+    }
+  }
+
   private static eventTimer: number | undefined;
   private static clearingEvents: boolean = false;
   private static logTimer: number | undefined;

@@ -4,6 +4,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.os.Build;
 import android.os.DeadObjectException;
 import android.os.Handler;
 import android.os.IBinder;
@@ -12,6 +13,7 @@ import android.os.RemoteException;
 import android.os.SystemClock;
 import android.util.Log;
 import java.util.Objects;
+import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -19,6 +21,8 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /** Holds one service binding for playback or explicit offline downloads. */
 public final class ProxyCacheClient implements AutoCloseable {
+    private static final Executor CONNECTION_CALLBACKS = Executors.newSingleThreadExecutor(task ->
+            new Thread(task, "rsproxycache-connection"));
     private static final ScheduledExecutorService EVENT_WORKER = Executors.newSingleThreadScheduledExecutor();
     public interface ReconnectListener {
         /** On the main thread. Resolve the original source again and resume at the saved position. */
@@ -199,7 +203,11 @@ public final class ProxyCacheClient implements AutoCloseable {
 
     private synchronized void bind() {
         Intent intent = new Intent(context, ProxyCacheService.class);
-        if (!context.bindService(intent, connection, Context.BIND_AUTO_CREATE)) {
+        // Android 10+ can deliver binding callbacks while the app's main thread is busy.
+        boolean accepted = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                ? context.bindService(intent, Context.BIND_AUTO_CREATE, CONNECTION_CALLBACKS, connection)
+                : context.bindService(intent, connection, Context.BIND_AUTO_CREATE);
+        if (!accepted) {
             context.unbindService(connection);
             failure = "Cannot bind cache service";
             notifyAll();
@@ -216,6 +224,15 @@ public final class ProxyCacheClient implements AutoCloseable {
     /** Worker thread only. Queries the published cache for a source URL. */
     public String cacheStatus(String source) {
         return call(service -> service.cacheStatus(source));
+    }
+
+    /**
+     * Worker thread only. Stops the shared proxy and clears its configured cache scope.
+     * Resolve a new playback URL afterwards; earlier signed URLs become invalid.
+     */
+    public void clearAllCache() {
+        String error = call(IProxyCache::clearAllCache);
+        if (error != null) throw new IllegalStateException(error);
     }
 
     /** Worker thread only. Starts or joins an explicit download and returns its JSON status. */

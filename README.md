@@ -71,6 +71,14 @@ cargo run --release --locked
 RPC_CACHE_DIR=./cache target/release/rs-proxy-cache clear 'https://media.example.com/video.mp4?token=a%2Fb&expires=123'
 ```
 
+清理当前作用域的全部缓存时，同样先停止服务：
+
+```sh
+RPC_CACHE_DIR=./cache target/release/rs-proxy-cache clear-all
+```
+
+非空作用域需设置对应的 `RPC_CACHE_SCOPE`。清理会删除已记录的缓存和未完成的暂存文件，保留其他作用域和非缓存文件。
+
 ### 独立服务离线下载
 
 使用 `POST /rpc/v1/offline/{完整源地址}` 开始任务，在同一路径用 `GET` 查询进度或用 `DELETE` 请求取消。HLS 可通过 `X-RPC-Bandwidth` 指定主播放列表中的带宽。

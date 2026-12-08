@@ -255,6 +255,57 @@ impl Cache {
         Ok(Self::with_index(dir, capacity, index, scope))
     }
 
+    /// Deletes all recorded cache data and staging files for one stopped scope.
+    /// Fails if a live cache still holds the directory lease.
+    pub fn clear_all(root: &Path, scope: &str) -> Result<()> {
+        if !root_directory_exists(root)?
+            || (!scope.is_empty() && !cache_directory_exists(&root.join("scoped"))?)
+        {
+            return Ok(());
+        }
+        let dir = scoped_dir(root.to_owned(), scope);
+        if !scope.is_empty() && !cache_directory_exists(&dir)? {
+            return Ok(());
+        }
+        let internal = dir.join(INTERNAL);
+        if !cache_directory_exists(&internal)? {
+            return Ok(());
+        }
+        let _lease = DirectoryLease::acquire(&dir)?;
+        if !cache_directory_exists(&internal)? {
+            return Ok(());
+        }
+        check_scope(&internal, scope)?;
+
+        for item in fs::read_dir(&internal)? {
+            let item = item?;
+            let path = item.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".json") {
+                if item.file_type()?.is_file() {
+                    match load(&dir, &path) {
+                        Ok(entry) => remove_cache_file(&entry.path)?,
+                        Err(error) if error.downcast_ref::<std::io::Error>()
+                            .is_some_and(|error| error.kind() != std::io::ErrorKind::NotFound) =>
+                        {
+                            return Err(error).context("read cache record during clear");
+                        }
+                        // An invalid record cannot prove ownership of a published file.
+                        Err(_) => remove_cache_file(&path.with_extension("part"))?,
+                    }
+                }
+                // Keep the record until its data is gone, so a failed delete can be retried.
+                remove_cache_file(&path)?;
+            } else if name.ends_with(".part") || name.starts_with(".rpc-stage-") {
+                remove_cache_file(&path)?;
+            }
+        }
+        tracing::info!("cache scope cleared");
+        Ok(())
+    }
+
     /// Opens the cache for an embedded proxy. Directory problems stay
     /// recoverable (requests fall back to the origin), but a cache scope
     /// mismatch is fatal: reusing another scope's directory could serve
@@ -1278,6 +1329,36 @@ impl Index {
 
 pub fn key(source: &str) -> String {
     format!("{:x}", Sha256::digest(source.as_bytes()))
+}
+
+fn root_directory_exists(path: &Path) -> Result<bool> {
+    match fs::metadata(path) {
+        Ok(metadata) => {
+            ensure!(metadata.is_dir(), "not a cache directory");
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).context("read cache directory"),
+    }
+}
+
+fn cache_directory_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            ensure!(metadata.is_dir(), "not a cache directory");
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).context("read cache directory"),
+    }
+}
+
+fn remove_cache_file(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("remove cache file"),
+    }
 }
 
 fn ensure_directory(path: &Path) -> Result<()> {

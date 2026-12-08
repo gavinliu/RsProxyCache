@@ -16,4 +16,5 @@ interface IProxyCache {
     @nullable String setLogListener(String minimumLevel, IProxyCacheLogs listener);
     @nullable String clearLogListener(IProxyCacheLogs listener);
     oneway void acknowledgeLog(IProxyCacheLogs listener, long deliveryId);
+    @nullable String clearAllCache();
 }

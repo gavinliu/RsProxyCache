@@ -61,6 +61,9 @@ void rpc_clear_log_callback(rpc_log_cleared_callback _Nullable on_cleared,
  * The default is 1000 ms. Free errors with rpc_free_string. */
 char * _Nullable rpc_set_metrics_interval_ms(uint32_t interval_ms);
 void rpc_close(void);
+/* Clear one stopped cache scope. NULL scope means unscoped. Free errors with rpc_free_string. */
+char * _Nullable rpc_clear_all_cache(const char * _Nonnull directory,
+                                     const char * _Nullable scope);
 void rpc_free_string(char * _Nullable value);
 
 #ifdef __cplusplus

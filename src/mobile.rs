@@ -277,6 +277,26 @@ mod ffi {
             .unwrap_or(ptr::null_mut())
     }
 
+    /// Offline maintenance for one directory and scope. Call after closing the proxy.
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn rpc_clear_all_cache(
+        directory: *const c_char,
+        scope: *const c_char,
+    ) -> *mut c_char {
+        let _dispatch = mobile_log::enter();
+        let result = (|| {
+            let directory = std::path::Path::new(unsafe { input(directory)? });
+            ensure!(directory.is_absolute(), "cache path must be absolute");
+            let scope = if scope.is_null() { "" } else { unsafe { input(scope)? } };
+            let instance = INSTANCE.lock().unwrap();
+            ensure!(instance.is_none(), "close the proxy before clearing the cache");
+            Cache::clear_all(directory, scope)
+        })();
+        result.err().map_or(ptr::null_mut(), |error| {
+            output(format!("{error:#}").replace('\0', "\\0"))
+        })
+    }
+
     #[unsafe(no_mangle)]
     extern "C" fn rpc_close() {
         close();
