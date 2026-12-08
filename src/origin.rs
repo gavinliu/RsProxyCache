@@ -22,6 +22,10 @@ use tokio_rustls::TlsConnector;
 
 use crate::events::{self, Failure};
 
+mod timing;
+pub(crate) use timing::OriginBody;
+use timing::{Attempt, Phase, Timing};
+
 #[derive(Debug)]
 struct OriginHostDenied;
 
@@ -466,7 +470,7 @@ impl Origin {
         method: Method,
         range: Option<&str>,
     ) -> Result<Response<Incoming>> {
-        let result = self.fetch_inner(source, method, range).await;
+        let result = self.fetch_inner(source, method, range, TIMEOUT).await;
         if let Err(error) = &result {
             events::record(|event| {
                 let failure = if error.is::<OriginHostDenied>() || error.is::<OriginAddressDenied>()
@@ -490,32 +494,48 @@ impl Origin {
         result
     }
 
+    pub(crate) async fn fetch_observed(
+        &self,
+        source: &str,
+        method: Method,
+        range: Option<&str>,
+    ) -> Result<Response<OriginBody>> {
+        let mut response = self.fetch(source, method, range).await?;
+        let attempt = response.extensions_mut().remove::<Attempt>();
+        Ok(response.map(|body| OriginBody::new(body, attempt)))
+    }
+
     async fn fetch_inner(
         &self,
         source: &str,
         method: Method,
         range: Option<&str>,
+        headers_timeout: Duration,
     ) -> Result<Response<Incoming>> {
         let entry_host = host(&self.validate(source)?).map(str::to_ascii_lowercase)?;
         let mut source = source.to_owned();
         for hop in 0..=5 {
             let started = Instant::now();
             let uri = self.validate(&source)?;
-            let mut response = timeout(TIMEOUT, self.send(&uri, method.clone(), range))
-                .await
+            let attempt = Attempt::new(&source, hop, started);
+            let mut timing = Timing::default();
+            let result = timeout(
+                headers_timeout,
+                self.send(&uri, method.clone(), range, &mut timing),
+            )
+            .await;
+            timing.finish_phase();
+            let elapsed_ms = events::millis(started.elapsed());
+            if let Some(attempt) = &attempt {
+                match result.as_ref().ok().and_then(|res| res.as_ref().ok()).map(|r| r.status().as_u16()) {
+                    Some(status) => attempt.report_response(&timing, elapsed_ms, status),
+                    None => attempt.report_failure(&timing, elapsed_ms, result.is_err()),
+                }
+            }
+            let mut response = result
                 .context("origin headers timed out")?
                 .context("origin request failed")?;
             let status = response.status().as_u16();
-            let elapsed_ms = events::millis(started.elapsed());
-            events::record(|event| {
-                event.event(
-                    "origin_response",
-                    serde_json::json!({
-                        "url": events::event_origin(&source),
-                        "httpStatus": status, "hop": hop, "headersElapsedMs": elapsed_ms,
-                    }),
-                )
-            });
             if response.status().is_client_error() || response.status().is_server_error() {
                 tracing::warn!(
                     status,
@@ -531,6 +551,9 @@ impl Origin {
                 let target = self.final_target(&entry_host, &source, &uri, hop > 0);
                 response.extensions_mut().insert(FinalTarget(target));
                 response.extensions_mut().insert(FinalUrl(source));
+                if let Some(attempt) = attempt {
+                    response.extensions_mut().insert(attempt);
+                }
                 return Ok(response);
             }
             let location = response.headers().get(header::LOCATION);
@@ -595,23 +618,31 @@ impl Origin {
         uri: &Uri,
         method: Method,
         range: Option<&str>,
+        timing: &mut Timing,
     ) -> Result<Response<Incoming>> {
         let host = host(uri)?;
         let https = uri.scheme_str() == Some("https");
         let port = uri.port_u16().unwrap_or(if https { 443 } else { 80 });
 
         // Resolve once and connect directly to an approved address.
-        let addresses = lookup_host((host, port))
-            .await
-            .context("resolve origin host")?
-            .filter(|address| self.allow_private || public(address.ip()))
-            .collect::<Vec<SocketAddr>>();
+        let mut addresses = match host.parse::<IpAddr>() {
+            Ok(ip) => vec![SocketAddr::new(ip, port)],
+            Err(_) => timing
+                .measure(Phase::Dns, lookup_host((host, port)))
+                .await
+                .context("resolve origin host")?
+                .collect(),
+        };
+        timing.set_phase(Phase::AddressFilter);
+        addresses.retain(|address| self.allow_private || public(address.ip()));
         if addresses.is_empty() {
             return Err(OriginAddressDenied.into());
         }
-        let stream = TcpStream::connect(addresses.as_slice())
+        let stream = timing
+            .measure(Phase::Tcp, TcpStream::connect(addresses.as_slice()))
             .await
             .context("connect to origin")?;
+        timing.set_phase(Phase::RequestHeaders);
         let target = uri.path_and_query().map_or("/", |value| value.as_str());
         let target = if target.starts_with('?') {
             format!("/{target}")
@@ -636,17 +667,22 @@ impl Origin {
         }
         let request = request.body(Empty::new())?;
         if https {
-            let name = ServerName::try_from(host.to_owned())?;
-            send(
-                self.tls
-                    .connect(name, stream)
-                    .await
-                    .context("origin TLS handshake")?,
-                request,
-            )
-            .await
+            let stream = timing
+                .measure(Phase::Tls, async {
+                    let name = ServerName::try_from(host.to_owned())?;
+                    self.tls
+                        .connect(name, stream)
+                        .await
+                        .context("origin TLS handshake")
+                })
+                .await?;
+            timing
+                .measure(Phase::RequestHeaders, send(stream, request))
+                .await
         } else {
-            send(stream, request).await
+            timing
+                .measure(Phase::RequestHeaders, send(stream, request))
+                .await
         }
     }
 }
@@ -1019,15 +1055,32 @@ mod tests {
 
         // The redirect hop carries the credential to the bound origin only;
         // the unbound port on the same host receives none of it.
-        let response = origin
-            .fetch(
-                &format!("https://127.0.0.1:{port}/redirect"),
-                Method::GET,
-                None,
-            )
+        let hub = crate::event_queue::Hub::default();
+        let mut events = hub.subscribe();
+        let telemetry = events::RequestEvents::new(&hub, 1, None, None, serde_json::json!({}));
+        let source = format!("https://127.0.0.1:{port}/redirect");
+        let response = events::CURRENT
+            .scope(telemetry, origin.fetch_observed(&source, Method::GET, None))
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
+        use http_body_util::BodyExt;
+        assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), "ok");
+        assert_eq!(events.try_recv().unwrap().kind, "request_started");
+        let first_hop = events.try_recv().unwrap();
+        assert_eq!(events.try_recv().unwrap().kind, "redirect");
+        let second_hop = events.try_recv().unwrap();
+        for (response, hop, status) in [(first_hop, 0, 302), (second_hop, 1, 200)] {
+            assert_eq!(response.kind, "origin_response");
+            assert_eq!(response.payload["hop"], hop);
+            assert_eq!(response.payload["originAttemptId"], hop + 1);
+            assert_eq!(response.payload["httpStatus"], status);
+            assert!(response.payload["tlsElapsedMs"].is_number());
+        }
+        let first_byte = events.try_recv().unwrap();
+        assert_eq!(first_byte.kind, "origin_first_byte");
+        assert_eq!(first_byte.payload["hop"], 1);
+        assert_eq!(first_byte.payload["originAttemptId"], 2);
         {
             let entries = log.lock().unwrap();
             assert_eq!(entries.len(), 2);
@@ -1038,6 +1091,34 @@ mod tests {
         assert_eq!(other.len(), 1);
         assert_eq!(other[0].0, "/final");
         assert!(other[0].1.get("cookie").is_none());
+    }
+
+    #[tokio::test]
+    async fn origin_headers_timeout_reports_the_incomplete_phase() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}/video", listener.local_addr().unwrap());
+        let upstream = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let origin = Origin::new(Origin::parse_hosts("127.0.0.1").unwrap(), true).unwrap();
+        let hub = crate::event_queue::Hub::default();
+        let mut receiver = hub.subscribe();
+        let telemetry = events::RequestEvents::new(&hub, 1, None, None, serde_json::json!({}));
+        let result = events::CURRENT
+            .scope(
+                telemetry,
+                origin.fetch_inner(&source, Method::GET, None, Duration::from_millis(150)),
+            )
+            .await;
+        assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
+        assert_eq!(receiver.try_recv().unwrap().kind, "request_started");
+        let failure = receiver.try_recv().unwrap();
+        assert_eq!(failure.kind, "origin_timing_failed");
+        assert_eq!(failure.payload["stage"], "request_headers");
+        assert_eq!(failure.payload["timedOut"], true);
+        assert!(failure.payload["requestHeadersElapsedMs"].is_number());
+        upstream.abort();
     }
 
     #[test]

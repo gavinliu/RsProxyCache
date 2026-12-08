@@ -304,7 +304,7 @@ impl Playback {
             if response.status().is_success() {
                 (hls::playlist_type(response.headers()), None)
             } else {
-                let response = self.origin.fetch(source, Method::GET, None).await?;
+                let response = self.origin.fetch_observed(source, Method::GET, None).await?;
                 if response.status().is_success() && hls::playlist_type(response.headers()) {
                     let playlist = self.canonical_playlist(response).await?;
                     (true, Some(playlist))
@@ -540,7 +540,7 @@ impl Playback {
     }
 
     async fn download_manifest(&self, source: &str) -> Result<String> {
-        let origin = self.origin.fetch(source, Method::GET, None).await?;
+        let origin = self.origin.fetch_observed(source, Method::GET, None).await?;
         if !origin.status().is_success() {
             return Err(anyhow::Error::new(OriginFailure("origin_response"))
                 .context(format!("playlist origin returned {}", origin.status())));

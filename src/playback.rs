@@ -30,7 +30,7 @@ use crate::{
     event_queue::Hub,
     events::{self, EventReceiver, Failure, InFlight, RequestEvents},
     hls::{self, Resource},
-    origin::{FinalTarget, FinalUrl, Origin, TIMEOUT},
+    origin::{FinalTarget, FinalUrl, Origin, OriginBody, TIMEOUT},
     range::{self, Requested},
 };
 
@@ -89,19 +89,19 @@ enum Part {
         entry: Arc<Entry>,
     },
     RemoteRange {
-        body: Incoming,
+        body: OriginBody,
         span: Range<u64>,
         version: Option<Arc<CacheVersion>>,
         flight: Option<GapLeader>,
     },
     RemoteWhole {
-        body: Incoming,
+        body: OriginBody,
         length: Option<u64>,
         writer: Option<Box<WholeWriter>>,
         flight: Option<WholeLeader>,
     },
     Passthrough {
-        body: Incoming,
+        body: OriginBody,
         length: Option<u64>,
     },
 }
@@ -334,13 +334,13 @@ impl Playback {
         if resource == Some(Resource::Playlist)
             || (resource.is_none() && hls::playlist_path(uri.path()))
         {
-            let origin = self.origin.fetch(source, Method::GET, None).await?;
+            let origin = self.origin.fetch_observed(source, Method::GET, None).await?;
             return self.playlist(entry, source, origin, head).await;
         }
         if resource == Some(Resource::Key) {
             let origin = self
                 .origin
-                .fetch(source, request.method().clone(), None)
+                .fetch_observed(source, request.method().clone(), None)
                 .await?;
             return self.key(origin, head).await;
         }
@@ -381,12 +381,12 @@ impl Playback {
                 tracing::debug!("cached metadata hit");
                 return media_response(requested, 0..metadata.size, &metadata, empty());
             }
-            let origin = self.origin.fetch(source, Method::HEAD, None).await?;
+            let origin = self.origin.fetch_observed(source, Method::HEAD, None).await?;
             if resource.is_none()
                 && origin.status().is_success()
                 && hls::playlist_type(origin.headers())
             {
-                let origin = self.origin.fetch(source, Method::GET, None).await?;
+                let origin = self.origin.fetch_observed(source, Method::GET, None).await?;
                 return self.playlist(entry, source, origin, true).await;
             }
             return relay_headers(origin.status(), origin.headers(), empty());
@@ -426,7 +426,7 @@ impl Playback {
         let upstream = requested.upstream();
         let mut origin = self
             .origin
-            .fetch(
+            .fetch_observed(
                 source,
                 Method::GET,
                 (!without_range).then_some(upstream.as_str()),
@@ -445,7 +445,7 @@ impl Playback {
                 _ => false,
             };
         if retry_without_range {
-            origin = self.origin.fetch(source, Method::GET, None).await?;
+            origin = self.origin.fetch_observed(source, Method::GET, None).await?;
             without_range = true;
         }
 
@@ -457,7 +457,7 @@ impl Playback {
                 // A source can cap an open-ended Range response. Fetch the complete manifest.
                 let (span, metadata) = partial_metadata(&origin)?;
                 if span != (0..metadata.size) {
-                    origin = self.origin.fetch(source, Method::GET, None).await?;
+                    origin = self.origin.fetch_observed(source, Method::GET, None).await?;
                 }
             }
             return self.playlist(entry, source, origin, false).await;
@@ -534,7 +534,7 @@ impl Playback {
         }
     }
 
-    async fn key(&self, origin: Response<Incoming>, head: bool) -> Result<Response<Body>> {
+    async fn key(&self, origin: Response<OriginBody>, head: bool) -> Result<Response<Body>> {
         let status = origin.status();
         let headers = origin.headers().clone();
         let body = if status.is_success() {
@@ -566,7 +566,7 @@ impl Playback {
         &self,
         entry: PlaylistEntry<'_>,
         source: &str,
-        origin: Response<Incoming>,
+        origin: Response<OriginBody>,
         head: bool,
     ) -> Result<Response<Body>> {
         if !origin.status().is_success() {
@@ -580,7 +580,7 @@ impl Playback {
         self.playlist_response(entry, &canonical, head)
     }
 
-    pub(crate) async fn canonical_playlist(&self, origin: Response<Incoming>) -> Result<String> {
+    pub(crate) async fn canonical_playlist(&self, origin: Response<OriginBody>) -> Result<String> {
         identity(origin.headers())?;
         if origin.status() == StatusCode::PARTIAL_CONTENT {
             let (span, metadata) = partial_metadata(&origin)?;
@@ -860,10 +860,10 @@ impl Playback {
         source: &str,
         span: &Range<u64>,
         flight: &GapLeader,
-    ) -> Result<Response<Incoming>> {
+    ) -> Result<Response<OriginBody>> {
         let result = self
             .origin
-            .fetch(source, Method::GET, Some(&range::upstream(span)))
+            .fetch_observed(source, Method::GET, Some(&range::upstream(span)))
             .await;
         match result.as_ref().map(Response::status) {
             Ok(StatusCode::RANGE_NOT_SATISFIABLE | StatusCode::PARTIAL_CONTENT) => {}
@@ -968,7 +968,7 @@ impl Playback {
         );
         let response = self
             .origin
-            .fetch(source, Method::GET, Some(&range::upstream(&span)))
+            .fetch_observed(source, Method::GET, Some(&range::upstream(&span)))
             .await?;
         note_origin_http_error(response.status());
         ensure!(
@@ -1020,7 +1020,7 @@ async fn send_local(
 
 async fn send_remote(
     sender: &Sender,
-    mut body: Incoming,
+    mut body: OriginBody,
     length: Option<u64>,
     mut writer: Option<BodyWriter>,
 ) -> Result<()> {
@@ -1100,7 +1100,7 @@ const END_OF_RESPONSE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Waits a bounded time for the origin body to end on its own. Further data, a
 /// timeout, or a transport and framing error leaves the response unconfirmed.
-async fn origin_ended(body: &mut Incoming) -> bool {
+async fn origin_ended(body: &mut OriginBody) -> bool {
     loop {
         let Ok(frame) = timeout(END_OF_RESPONSE, body.frame()).await else {
             return false;
@@ -1118,7 +1118,7 @@ async fn origin_ended(body: &mut Incoming) -> bool {
     }
 }
 
-fn partial_metadata(response: &Response<Incoming>) -> Result<(Range<u64>, Metadata)> {
+fn partial_metadata(response: &Response<OriginBody>) -> Result<(Range<u64>, Metadata)> {
     let headers = response.headers();
     identity(headers)?;
     let (span, size) = headers
@@ -1133,7 +1133,7 @@ fn partial_metadata(response: &Response<Incoming>) -> Result<(Range<u64>, Metada
     Ok((span, origin_metadata(response, size)?))
 }
 
-fn origin_metadata(response: &Response<Incoming>, size: u64) -> Result<Metadata> {
+fn origin_metadata(response: &Response<OriginBody>, size: u64) -> Result<Metadata> {
     let headers = response.headers();
     let target = response
         .extensions()
@@ -1171,7 +1171,7 @@ fn invalid_hls_key_length(status: StatusCode, stage: &'static str) -> anyhow::Er
     anyhow::anyhow!("invalid AES-128 key length")
 }
 
-async fn collect_limited(origin: Response<Incoming>, limit: usize) -> Result<Bytes> {
+async fn collect_limited(origin: Response<OriginBody>, limit: usize) -> Result<Bytes> {
     let status = origin.status().as_u16();
     let body = origin.into_body().map_frame(|frame| {
         if let Some(data) = frame.data_ref() {
