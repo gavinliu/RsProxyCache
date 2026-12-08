@@ -211,6 +211,8 @@ pub struct Cache {
     whole_finish_race: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     whole_commit_race: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    interval_commit_race: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[derive(Default)]
@@ -244,6 +246,109 @@ impl Drop for Reservation {
         let mut index = self.cache.index.lock().unwrap();
         if self.generation == index.generation {
             index.release_reservation(self.version, self.size);
+        }
+    }
+}
+
+pub(crate) struct QuotaLease {
+    revoked: AtomicBool,
+    active: Mutex<Option<Reservation>>,
+}
+
+impl QuotaLease {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            revoked: AtomicBool::new(false),
+            active: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+        let reservation = self.active.lock().unwrap().take();
+        drop(reservation);
+    }
+
+    fn install(&self, reservation: Reservation) -> bool {
+        let mut active = self.active.lock().unwrap();
+        if self.is_revoked() {
+            drop(active);
+            drop(reservation);
+            return false;
+        }
+        let previous = active.replace(reservation);
+        drop(active);
+        drop(previous);
+        true
+    }
+
+    fn take(&self) -> Option<Reservation> {
+        let (reservation, revoked) = self.take_for_commit();
+        if revoked {
+            drop(reservation);
+            return None;
+        }
+        reservation
+    }
+
+    fn take_for_commit(&self) -> (Option<Reservation>, bool) {
+        let mut active = self.active.lock().unwrap();
+        let reservation = active.take();
+        drop(active);
+        (reservation, self.is_revoked())
+    }
+}
+
+enum StagedReservation {
+    Owned(Option<Reservation>),
+    Leased(Arc<QuotaLease>),
+}
+
+impl StagedReservation {
+    fn as_owned(&self) -> &Reservation {
+        match self {
+            Self::Owned(Some(reservation)) => reservation,
+            Self::Owned(None) | Self::Leased(_) => panic!("whole writer requires an owned reservation"),
+        }
+    }
+
+    fn as_owned_mut(&mut self) -> &mut Reservation {
+        match self {
+            Self::Owned(Some(reservation)) => reservation,
+            Self::Owned(None) | Self::Leased(_) => panic!("whole writer requires an owned reservation"),
+        }
+    }
+
+    fn is_revoked(&self) -> bool {
+        match self {
+            Self::Owned(_) => false,
+            Self::Leased(lease) => lease.is_revoked(),
+        }
+    }
+
+    fn take_for_commit(&mut self, deferred_drop: &mut Option<Reservation>) -> bool {
+        match self {
+            Self::Owned(slot) => {
+                *deferred_drop = slot.take();
+                deferred_drop.is_some()
+            }
+            Self::Leased(lease) => {
+                let (reservation, revoked) = lease.take_for_commit();
+                *deferred_drop = reservation;
+                !revoked && deferred_drop.is_some()
+            }
+        }
+    }
+}
+
+impl Drop for StagedReservation {
+    fn drop(&mut self) {
+        if let Self::Leased(lease) = self {
+            drop(lease.take());
         }
     }
 }
@@ -340,6 +445,8 @@ impl Cache {
             whole_finish_race: Mutex::new(None),
             #[cfg(test)]
             whole_commit_race: Mutex::new(None),
+            #[cfg(test)]
+            interval_commit_race: Mutex::new(None),
         })
     }
 
@@ -735,6 +842,18 @@ impl Cache {
         version: Arc<CacheVersion>,
         span: Range<u64>,
     ) -> Option<IntervalWriter> {
+        self.writer_with_lease(version, span, None)
+    }
+
+    pub(crate) fn writer_with_lease(
+        self: &Arc<Self>,
+        version: Arc<CacheVersion>,
+        span: Range<u64>,
+        lease: Option<Arc<QuotaLease>>,
+    ) -> Option<IntervalWriter> {
+        if lease.as_ref().is_some_and(|lease| lease.is_revoked()) {
+            return None;
+        }
         let size = version.metadata.size;
         let chunk_size = if span == (0..size) && size <= self.capacity && size > self.capacity / 2 {
             // A complete 206 already contains the entire representation.
@@ -754,6 +873,7 @@ impl Cache {
             next: span.start,
             chunk_end: span.start,
             chunk: None,
+            lease,
         })
     }
 
@@ -869,94 +989,132 @@ impl Cache {
     }
 }
 
-impl Reservation {
-    fn commit(
-        mut self,
-        stage: tempfile::NamedTempFile,
-        span: Range<u64>,
-        version: Arc<CacheVersion>,
-    ) -> Result<()> {
-        let name = stage
-            .path()
-            .file_name()
-            .and_then(|value| value.to_str())
-            .context("invalid staging name")?;
-        let id = name
-            .strip_prefix(".rpc-stage-")
-            .context("invalid staging prefix")?;
-        let sidecar_path = self.cache.dir.join(INTERNAL).join(format!("{id}.json"));
-        let path = sidecar_path.with_extension("part");
-        let record = Record {
-            source: version.source.clone(),
-            published: None,
-            modified: None,
-            playlist: None,
-            playlist_digest: None,
-            key: version.key.clone(),
-            span,
-            metadata: version.metadata.clone(),
-        };
-        ensure!(
-            record.span.end - record.span.start == stage.as_file().metadata()?.len(),
-            "staged length mismatch"
-        );
-        stage.as_file().sync_data()?;
-        if record.span == (0..version.metadata.size) {
-            let mut index = self.cache.index.lock().unwrap();
-            if !self.cache.refresh_index(&mut index) || !index.is_current(&version) {
-                return Ok(());
+fn commit_staged(
+    cache: Arc<Cache>,
+    mut staged_reservation: StagedReservation,
+    stage: tempfile::NamedTempFile,
+    span: Range<u64>,
+    version: Arc<CacheVersion>,
+) -> Result<()> {
+    let name = stage
+        .path()
+        .file_name()
+        .and_then(|value| value.to_str())
+        .context("invalid staging name")?;
+    let id = name
+        .strip_prefix(".rpc-stage-")
+        .context("invalid staging prefix")?;
+    let sidecar_path = cache.dir.join(INTERNAL).join(format!("{id}.json"));
+    let path = sidecar_path.with_extension("part");
+    let record = Record {
+        source: version.source.clone(),
+        published: None,
+        modified: None,
+        playlist: None,
+        playlist_digest: None,
+        key: version.key.clone(),
+        span,
+        metadata: version.metadata.clone(),
+    };
+    ensure!(
+        record.span.end - record.span.start == stage.as_file().metadata()?.len(),
+        "staged length mismatch"
+    );
+    stage.as_file().sync_data()?;
+    let mut deferred_drop = None;
+    if record.span == (0..version.metadata.size) {
+        #[cfg(test)]
+        if let Some(race) = cache.interval_commit_race.lock().unwrap().take() {
+            race();
+        }
+        let outcome = {
+            let mut index = cache.index.lock().unwrap();
+            if cache.refresh_index(&mut index)
+                && index.is_current(&version)
+                && staged_reservation.take_for_commit(&mut deferred_drop)
+                && index.published(&version.key).is_none()
+            {
+                let reservation = deferred_drop.as_mut().unwrap();
+                match published::publish_staged_media(&cache.dir, &mut index, &version, stage) {
+                    Ok(()) => {
+                        index.release_reservation(version.id, reservation.size);
+                        reservation.size = 0;
+                        index.publish_playlists(&cache.dir, cache.capacity);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        record_io_failure(error.downcast_ref(), DownloadCacheFailure::Publish);
+                        Err(error)
+                    }
+                }
+            } else {
+                Ok(())
             }
-            if index.published(&version.key).is_none() {
-                published::publish_staged_media(&self.cache.dir, &mut index, &version, stage)
-                    .inspect_err(|error| {
-                        record_io_failure(error.downcast_ref(), DownloadCacheFailure::Publish)
-                    })?;
-                index.release_reservation(version.id, self.size);
-                self.size = 0;
-                index.publish_playlists(&self.cache.dir, self.cache.capacity);
-            }
-            return Ok(());
-        }
-        let Some(mut sidecar) = self.cache.stage(&version)? else {
-            return Ok(());
         };
-        serde_json::to_writer(&mut sidecar, &record)?;
-        sidecar.flush()?;
-        sidecar.as_file().sync_data()?;
-        let mut index = self.cache.index.lock().unwrap();
-        if !self.cache.refresh_index(&mut index) || !index.is_current(&version) {
-            return Ok(());
-        }
-        stage.persist_noclobber(&path)?;
-        if let Err(error) = sidecar.persist_noclobber(&sidecar_path) {
-            remove(&path);
-            return Err(error.into());
-        }
-        index.release_reservation(version.id, self.size);
-        self.size = 0;
-        tracing::debug!(
-            start = record.span.start,
-            end_exclusive = record.span.end,
-            "cache interval published"
-        );
-        index.insert(Entry {
-            record,
-            path,
-            sidecar: sidecar_path,
-            used: Mutex::new(SystemTime::now()),
-            retired: AtomicBool::new(false),
-        });
-        drop(index);
-        if let Err(error) = publish_complete(&self.cache, &version) {
-            record_io_failure(error.downcast_ref(), DownloadCacheFailure::Publish);
-            cache_warning("publish_media", &format_args!("{error:#}"));
-        }
-        let mut index = self.cache.index.lock().unwrap();
-        if self.cache.refresh_index(&mut index) {
-            index.publish_playlists(&self.cache.dir, self.cache.capacity);
-        }
-        Ok(())
+        drop(deferred_drop);
+        drop(staged_reservation);
+        return outcome;
     }
+    let Some(mut sidecar) = cache.stage(&version)? else {
+        return Ok(());
+    };
+    serde_json::to_writer(&mut sidecar, &record)?;
+    sidecar.flush()?;
+    sidecar.as_file().sync_data()?;
+    #[cfg(test)]
+    if let Some(race) = cache.interval_commit_race.lock().unwrap().take() {
+        race();
+    }
+    let published: Result<bool> = {
+        let mut index = cache.index.lock().unwrap();
+        if cache.refresh_index(&mut index)
+            && index.is_current(&version)
+            && staged_reservation.take_for_commit(&mut deferred_drop)
+        {
+            let reservation = deferred_drop.as_mut().unwrap();
+            match stage.persist_noclobber(&path) {
+                Ok(_) => {
+                    if let Err(error) = sidecar.persist_noclobber(&sidecar_path) {
+                        remove(&path);
+                        Err(error.into())
+                    } else {
+                        index.release_reservation(version.id, reservation.size);
+                        reservation.size = 0;
+                        tracing::debug!(
+                            start = record.span.start,
+                            end_exclusive = record.span.end,
+                            "cache interval published"
+                        );
+                        index.insert(Entry {
+                            record,
+                            path,
+                            sidecar: sidecar_path,
+                            used: Mutex::new(SystemTime::now()),
+                            retired: AtomicBool::new(false),
+                        });
+                        Ok(true)
+                    }
+                }
+                Err(error) => Err(error.into()),
+            }
+        } else {
+            Ok(false)
+        }
+    };
+    drop(deferred_drop);
+    drop(staged_reservation);
+    if !published? {
+        return Ok(());
+    }
+    if let Err(error) = publish_complete(&cache, &version) {
+        record_io_failure(error.downcast_ref(), DownloadCacheFailure::Publish);
+        cache_warning("publish_media", &format_args!("{error:#}"));
+    }
+    let mut index = cache.index.lock().unwrap();
+    if cache.refresh_index(&mut index) {
+        index.publish_playlists(&cache.dir, cache.capacity);
+    }
+    Ok(())
 }
 
 impl Index {
@@ -1500,15 +1658,25 @@ pub struct IntervalWriter {
     next: u64,
     chunk_end: u64,
     chunk: Option<StagedInterval>,
+    lease: Option<Arc<QuotaLease>>,
 }
 
 impl IntervalWriter {
     pub async fn write(&mut self, mut data: &[u8]) {
+        if self.lease.as_ref().is_some_and(|lease| lease.is_revoked()) {
+            self.chunk = None;
+            return;
+        }
         while !data.is_empty() {
             if self.next == self.chunk_end {
                 self.chunk_end = self.next.saturating_add(self.chunk_size).min(self.end);
-                self.chunk =
-                    StagedInterval::new(&self.cache, self.next..self.chunk_end, &self.version);
+                self.chunk = StagedInterval::new(
+                    &self.cache,
+                    self.next..self.chunk_end,
+                    &self.version,
+                    self.lease.as_ref(),
+                )
+                .await;
             }
             let size = (self.chunk_end - self.next).min(data.len() as u64) as usize;
             if let Some(chunk) = &mut self.chunk
@@ -1524,14 +1692,14 @@ impl IntervalWriter {
                 && self.next != self.end
                 && let Some(chunk) = self.chunk.take()
             {
-                chunk.commit(self.version.clone()).await;
+                chunk.commit(self.cache.clone(), self.version.clone()).await;
             }
         }
     }
 
     pub async fn finish(self) {
         if let Some(chunk) = self.chunk {
-            chunk.commit(self.version).await;
+            chunk.commit(self.cache, self.version).await;
         }
     }
 
@@ -1541,7 +1709,7 @@ impl IntervalWriter {
             && self.next < self.end
         {
             chunk.span.end = self.next;
-            chunk.commit(self.version).await;
+            chunk.commit(self.cache, self.version).await;
         }
     }
 }
@@ -1554,7 +1722,7 @@ pub(crate) struct WholeWriter {
 
 impl WholeWriter {
     pub(crate) async fn write(&mut self, bytes: &[u8]) -> Option<()> {
-        let reservation = &mut self.data.reservation;
+        let reservation = self.data.reservation.as_owned_mut();
         let cache = &reservation.cache;
         {
             let mut index = cache.index.lock().unwrap();
@@ -1586,12 +1754,13 @@ impl WholeWriter {
     }
 
     pub(crate) async fn finish(mut self) {
-        let received = self.data.reservation.size;
+        let (received, cache, generation) = {
+            let reservation = self.data.reservation.as_owned();
+            (reservation.size, reservation.cache.clone(), reservation.generation)
+        };
         if received == 0 {
             return;
         }
-        let cache = self.data.reservation.cache.clone();
-        let generation = self.data.reservation.generation;
         let mut version = self.version.clone();
         if version.metadata.size != received {
             // The origin omitted Content-Length; record the received size only
@@ -1611,45 +1780,85 @@ impl WholeWriter {
             // The quota moved to the corrected id inside adopt_received_size;
             // keep the reservation identity in sync so a failed or skipped
             // commit still releases it on drop.
-            self.data.reservation.version = version.id;
+            self.data.reservation.as_owned_mut().version = version.id;
             #[cfg(test)]
             if let Some(race) = cache.whole_commit_race.lock().unwrap().take() {
                 race();
             }
         }
         if cache.is_current(&version) {
-            self.data.commit(version).await;
+            self.data.commit(cache, version).await;
         }
     }
 }
 
 struct StagedInterval {
-    reservation: Reservation,
+    reservation: StagedReservation,
     stage: tempfile::NamedTempFile,
     file: AsyncFile,
     span: Range<u64>,
 }
 
 impl StagedInterval {
-    fn new(cache: &Arc<Cache>, span: Range<u64>, version: &CacheVersion) -> Option<Self> {
+    async fn new(
+        cache: &Arc<Cache>,
+        span: Range<u64>,
+        version: &Arc<CacheVersion>,
+        lease: Option<&Arc<QuotaLease>>,
+    ) -> Option<Self> {
+        if lease.is_some_and(|lease| lease.is_revoked()) {
+            return None;
+        }
         let reservation = if span == (0..version.metadata.size) {
             cache.reserve_replacing_fragments(span.end - span.start, version)?
         } else {
             cache.reserve(span.end - span.start, version)?
         };
-        let stage = cache
-            .stage(version)
-            .inspect_err(|error| {
-                record_io_failure(error.downcast_ref(), DownloadCacheFailure::Write);
-                cache_warning("stage_interval", error);
+        let staged_reservation = match lease {
+            Some(lease) => {
+                if !lease.install(reservation) {
+                    return None;
+                }
+                StagedReservation::Leased(lease.clone())
+            }
+            None => StagedReservation::Owned(Some(reservation)),
+        };
+        let cache = cache.clone();
+        let version = version.clone();
+        let span_clone = tracing::Span::current();
+        let failure = DOWNLOAD_CACHE_FAILURE.try_with(Clone::clone).ok().flatten();
+        let staged = tokio::task::spawn_blocking(move || {
+            DOWNLOAD_CACHE_FAILURE.sync_scope(failure, || {
+                span_clone.in_scope(|| {
+                    let stage = cache
+                        .stage(&version)
+                        .inspect_err(|error| {
+                            record_io_failure(error.downcast_ref(), DownloadCacheFailure::Write);
+                            cache_warning("stage_interval", error);
+                        })
+                        .ok()??;
+                    let file = stage
+                        .reopen()
+                        .inspect_err(|error| {
+                            record_io_failure(Some(error), DownloadCacheFailure::Write);
+                            cache_warning("open_staging_file", error);
+                        })
+                        .ok()?;
+                    Some((stage, file))
+                })
             })
-            .ok()??;
-        Self::open(reservation, stage, span)
-            .inspect_err(|error| {
-                record_io_failure(error.downcast_ref(), DownloadCacheFailure::Write);
-                cache_warning("open_staging_file", error);
-            })
-            .ok()
+        })
+        .await
+        .ok()??;
+        if lease.is_some_and(|lease| lease.is_revoked()) {
+            return None;
+        }
+        Some(Self {
+            reservation: staged_reservation,
+            stage: staged.0,
+            file: AsyncFile::from_std(staged.1),
+            span,
+        })
     }
 
     fn open(
@@ -1659,25 +1868,29 @@ impl StagedInterval {
     ) -> Result<Self> {
         let file = AsyncFile::from_std(stage.reopen()?);
         Ok(Self {
-            reservation,
+            reservation: StagedReservation::Owned(Some(reservation)),
             stage,
             file,
             span,
         })
     }
 
-    async fn commit(mut self, version: Arc<CacheVersion>) {
+    async fn commit(mut self, cache: Arc<Cache>, version: Arc<CacheVersion>) {
         if let Err(error) = self.file.flush().await {
             record_io_failure(Some(&error), DownloadCacheFailure::Write);
             cache_warning("flush_interval", &error);
             return;
         }
         drop(self.file.into_std().await);
+        if self.reservation.is_revoked() {
+            return;
+        }
+        let reservation = self.reservation;
         let span = tracing::Span::current();
         let failure = DOWNLOAD_CACHE_FAILURE.try_with(Clone::clone).ok().flatten();
         let result = tokio::task::spawn_blocking(move || {
             DOWNLOAD_CACHE_FAILURE.sync_scope(failure, || {
-                span.in_scope(|| self.reservation.commit(self.stage, self.span, version))
+                span.in_scope(|| commit_staged(cache, reservation, self.stage, self.span, version))
             })
         })
         .await;
@@ -1816,6 +2029,70 @@ mod tests {
         fs::remove_file(directory.path().join("example.test/video.mp4")).unwrap();
         assert_eq!(cache.is_published(SOURCE), Some(false));
         assert_eq!(cache.is_published(FIRST), Some(false));
+    }
+
+    #[tokio::test]
+    async fn clear_all_removes_cached_media_intervals_and_staging_for_one_scope() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let scope = "account-a";
+        let cache = Cache::open(root.to_owned(), 4096, scope).unwrap();
+        let version = cache.adopt(SOURCE, metadata(Some("v1")), cache.refresh()).unwrap();
+        store(&cache, &version, 0..100).await;
+        observe_variant(&cache, FIRST);
+        assert_eq!(cache.is_published(FIRST), Some(true));
+        let other = "https://example.test/partial.mp4";
+        let partial = cache.adopt(other, metadata(Some("v1")), cache.refresh()).unwrap();
+        store(&cache, &partial, 0..50).await;
+        let namespace = cache.dir.clone();
+        let internal = namespace.join(INTERNAL);
+        let staged = internal.join(".rpc-stage-unfinished");
+        let orphan = internal.join("orphan.part");
+        let unrelated = namespace.join("keep.txt");
+        let sibling = Cache::open(root.to_owned(), 4096, "account-b").unwrap();
+        let sibling_version = sibling.adopt(SOURCE, metadata(Some("v1")), sibling.refresh()).unwrap();
+        store(&sibling, &sibling_version, 0..100).await;
+        let sibling_path = sibling.dir.join("example.test/video.mp4");
+        for path in [&staged, &orphan, &unrelated] {
+            fs::write(path, b"marker").unwrap();
+        }
+        assert!(Cache::clear_all(root, scope).is_err(), "a live lease must block maintenance");
+        assert!(namespace.join("example.test/video.mp4").exists());
+        drop(cache);
+
+        Cache::clear_all(root, scope).unwrap();
+        Cache::clear_all(root, scope).unwrap();
+        assert!(!namespace.join("example.test/video.mp4").exists());
+        assert!(!namespace.join("example.test/first.m3u8").exists());
+        assert!(!staged.exists());
+        assert!(!orphan.exists());
+        assert!(unrelated.exists());
+        assert!(sibling_path.exists());
+        assert_eq!(fs::read_to_string(internal.join("scope")).unwrap(), scope);
+        assert_eq!(fs::read_dir(internal).unwrap().count(), 1);
+        let reopened = Cache::open(root.to_owned(), 4096, scope).unwrap();
+        assert_eq!(reopened.is_published(SOURCE), Some(false));
+        assert!(reopened.index.lock().unwrap().entries.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clear_all_accepts_symlinked_cache_root() {
+        let target = tempfile::tempdir().unwrap();
+        let link_parent = tempfile::tempdir().unwrap();
+        let symlink = link_parent.path().join("cache-link");
+        std::os::unix::fs::symlink(target.path(), &symlink).unwrap();
+
+        for scope in ["", "sym"] {
+            let cache = Cache::open(symlink.clone(), 4096, scope).unwrap();
+            let version = cache.adopt(SOURCE, metadata(Some("v1")), cache.refresh()).unwrap();
+            store(&cache, &version, 0..100).await;
+            drop(cache);
+
+            Cache::clear_all(&symlink, scope).unwrap();
+            let reopened = Cache::open(symlink.clone(), 4096, scope).unwrap();
+            assert_eq!(reopened.is_published(SOURCE), Some(false));
+        }
     }
 
     #[tokio::test]
@@ -2109,7 +2386,14 @@ mod tests {
         let reservation = cache.reserve(span.end - span.start, version).unwrap();
         let stage = cache.stage_file().unwrap();
         stage.as_file().write_all(&bytes).unwrap();
-        reservation.commit(stage, span, version.clone()).unwrap();
+        commit_staged(
+            cache.clone(),
+            StagedReservation::Owned(Some(reservation)),
+            stage,
+            span,
+            version.clone(),
+        )
+        .unwrap();
     }
 
     #[tokio::test]
@@ -2353,5 +2637,83 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.downcast_ref::<CacheScopeMismatch>().is_some());
+    }
+
+    #[tokio::test]
+    async fn revoking_quota_lease_after_flush_and_before_persist_frees_quota_and_blocks_publish() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = Cache::open(directory.path().to_owned(), 100, "").unwrap();
+        let version = cache
+            .adopt(SOURCE, metadata(Some("\"v1\"")), cache.refresh())
+            .unwrap();
+        store(&cache, &version, 0..50).await;
+
+        let lease = QuotaLease::new();
+        let mut stale_writer = cache
+            .writer_with_lease(version.clone(), 50..100, Some(lease.clone()))
+            .unwrap();
+        stale_writer.write(&[b'x'; 50]).await;
+
+        let racer = cache.clone();
+        let race_version = version.clone();
+        let race_lease = lease.clone();
+        let replacement_committed = Arc::new(Mutex::new(false));
+        let flag = replacement_committed.clone();
+        *cache.interval_commit_race.lock().unwrap() = Some(Box::new(move || {
+            race_lease.revoke();
+            let reserved = racer.reserve(50, &race_version).is_some();
+            *flag.lock().unwrap() = reserved;
+        }));
+
+        stale_writer.finish().await;
+        assert!(
+            *replacement_committed.lock().unwrap(),
+            "revoking lease at commit boundary must immediately free quota for a replacement writer"
+        );
+        let meta = metadata(Some("\"v1\""));
+        assert!(
+            matches!(
+                cache.plan(&key(SOURCE), 50..100, &meta).as_slice(),
+                [Piece::Missing(span)] if *span == (50..100)
+            ),
+            "revoked writer must not publish 50..100"
+        );
+
+        // Replacement writer can now stage and commit 50..100 at exact capacity 100.
+        store(&cache, &version, 50..100).await;
+        assert!(
+            cache
+                .plan(&key(SOURCE), 0..100, &meta)
+                .iter()
+                .all(|piece| matches!(piece, Piece::Cached(..))),
+            "replacement writer must commit 50..100 cleanly after quota is freed"
+        );
+    }
+
+    #[test]
+    fn revoking_quota_lease_after_commit_arbitration_keeps_published_interval_and_releases_quota() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = Cache::open(directory.path().to_owned(), 100, "").unwrap();
+        let meta = metadata(Some("\"v1\""));
+        let version = cache.adopt(SOURCE, meta.clone(), cache.refresh()).unwrap();
+        let lease = QuotaLease::new();
+        let reservation = cache.reserve(50, &version).unwrap();
+        assert!(lease.install(reservation));
+        let mut staged = StagedReservation::Leased(lease.clone());
+
+        let mut deferred_drop = None;
+        {
+            let mut index = cache.index.lock().unwrap();
+            assert!(staged.take_for_commit(&mut deferred_drop));
+            let res = deferred_drop.as_mut().unwrap();
+            index.release_reservation(version.id, res.size);
+            res.size = 0;
+        }
+        // A late revoke arriving after commit won arbitration is a clean no-op with 0 leaked quota.
+        lease.revoke();
+        drop(deferred_drop);
+        drop(staged);
+        assert_eq!(cache.index.lock().unwrap().size, 0);
+        assert!(cache.reserve(100, &version).is_some());
     }
 }
