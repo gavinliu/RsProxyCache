@@ -2,7 +2,10 @@
 use std::{
     io,
     pin::Pin,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -117,6 +120,7 @@ pub(crate) struct Failure {
 
 pub(crate) struct RequestEvents {
     id: u64,
+    next_origin_attempt: AtomicU64,
     source: Option<EventResource>,
     resource: Option<EventResource>,
     started: Instant,
@@ -133,6 +137,7 @@ impl RequestEvents {
     ) -> Option<Arc<Self>> {
         let mut request = Self {
             id,
+            next_origin_attempt: AtomicU64::new(1),
             source,
             resource,
             started: Instant::now(),
@@ -161,6 +166,10 @@ impl RequestEvents {
             }
         });
         Some(request)
+    }
+
+    pub(crate) fn next_origin_attempt_id(&self) -> u64 {
+        self.next_origin_attempt.fetch_add(1, Ordering::Relaxed)
     }
 
     fn make_event(&self, kind: &'static str, payload: Value) -> Event {

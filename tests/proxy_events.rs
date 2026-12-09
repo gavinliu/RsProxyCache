@@ -3,7 +3,7 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 use rs_proxy_cache::{cache::Cache, origin::Origin, playback::Playback};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     time::timeout,
 };
 
@@ -75,6 +75,31 @@ async fn cold_hot_and_mixed_ranges_report_actual_bytes() {
         );
         let id = &sequence[0]["requestId"];
         assert!(sequence.iter().all(|event| &event["requestId"] == id));
+        let headers = sequence
+            .iter()
+            .find(|event| event["type"] == "origin_response");
+        let first_byte = sequence
+            .iter()
+            .find(|event| event["type"] == "origin_first_byte");
+        if origin_bytes == 0 {
+            assert!(headers.is_none());
+            assert!(first_byte.is_none());
+        } else {
+            let headers = &headers.unwrap()["payload"];
+            assert_eq!(headers["hop"], 0);
+            assert!(headers["dnsElapsedMs"].is_null()); // IP literal
+            assert!(headers["tcpElapsedMs"].is_number(), "{headers}");
+            assert!(headers["tlsElapsedMs"].is_null()); // plain HTTP
+            assert!(headers["requestHeadersElapsedMs"].is_number());
+            let first_byte = &first_byte.unwrap()["payload"];
+            assert_eq!(first_byte["hop"], 0);
+            assert_eq!(first_byte["originAttemptId"], headers["originAttemptId"]);
+            assert_eq!(headers["originAttemptId"], 1);
+            assert!(
+                first_byte["firstByteElapsedMs"].as_u64().unwrap()
+                    >= headers["headersElapsedMs"].as_u64().unwrap()
+            );
+        }
         for (kind, expected) in [("origin_bytes", origin_bytes), ("local_bytes", local_bytes)] {
             let bytes: u64 = sequence
                 .iter()
@@ -88,12 +113,599 @@ async fn cold_hot_and_mixed_ranges_report_actual_bytes() {
     server.abort();
 }
 
+#[tokio::test]
+async fn origin_timing_reports_attempt_that_ends_before_headers() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = upstream.local_addr().unwrap().port();
+    let source = format!("http://localhost:{port}/private.mp4?token=secret");
+    let origin = tokio::spawn(async move {
+        let (mut socket, _) = upstream.accept().await.unwrap();
+        read_headers(&mut socket).await;
+        // Close the connection before writing response headers.
+    });
+    let (_dir, address, mut events, server) = start_proxy_for_hosts("localhost").await;
+    let mut socket = request(address, &source).await;
+    assert!(read_response(&mut socket).await.starts_with("HTTP/1.1 502"));
+
+    let mut timing_failure = None;
+    loop {
+        let event = timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(event.kind, "origin_response");
+        assert_ne!(event.kind, "origin_first_byte");
+        if event.kind == "origin_timing_failed" {
+            timing_failure = Some(event.payload);
+        } else if event.kind == "request_finished" {
+            break;
+        }
+    }
+    let failure = timing_failure.expect("timing for the failed origin attempt");
+    assert_eq!(failure["url"], format!("http://localhost:{port}"));
+    assert_eq!(failure["hop"], 0);
+    assert_eq!(failure["stage"], "request_headers");
+    assert_eq!(failure["timedOut"], false);
+    assert!(failure["dnsElapsedMs"].is_number());
+    assert!(failure["tcpElapsedMs"].is_number());
+    assert!(failure["tlsElapsedMs"].is_null());
+    assert!(failure["requestHeadersElapsedMs"].is_number());
+    origin.await.unwrap();
+    server.abort();
+}
+
 async fn read_headers(socket: &mut tokio::net::TcpStream) -> String {
     let mut headers = Vec::new();
     while !headers.ends_with(b"\r\n\r\n") {
         headers.push(socket.read_u8().await.unwrap());
     }
     String::from_utf8(headers).unwrap()
+}
+
+async fn write_gap_range(socket: &mut TcpStream, span: &str, data: &str) {
+    let response = format!(
+        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {span}/16\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n{data}",
+        data.len()
+    );
+    socket.write_all(response.as_bytes()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_range_sends_headers_before_the_origin_gap_responds() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!("http://{}/video.mp4", upstream.local_addr().unwrap());
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let origin = tokio::spawn(async move {
+        let (mut seed, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut seed).await.contains("bytes=0-7"));
+        write_gap_range(&mut seed, "0-7", "abcdefgh").await;
+        let (mut gap, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut gap).await.contains("bytes=8-15"));
+        wait.await.unwrap();
+        write_gap_range(&mut gap, "8-15", "ijklmnop").await;
+    });
+    let (_dir, address, _events, server) = start_proxy().await;
+    let mut seed = request_with_range(address, &source, Some("0-7")).await;
+    assert!(read_response(&mut seed).await.ends_with("abcdefgh"));
+
+    let mut socket = request_with_range(address, &source, Some("2-")).await;
+    let headers = timeout(Duration::from_secs(1), read_headers(&mut socket))
+        .await
+        .expect("206 headers must not wait for the origin gap");
+    assert!(headers.starts_with("HTTP/1.1 206"));
+    assert!(headers.to_ascii_lowercase().contains("content-range: bytes 2-15/16"));
+    release.send(()).unwrap();
+    assert_eq!(read_response(&mut socket).await, "cdefghijklmnop");
+    origin.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_open_ranges_recover_after_the_gap_leader_disconnects() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!("http://{}/video.mp4", upstream.local_addr().unwrap());
+    let (leader_entered, leader_wait) = tokio::sync::oneshot::channel();
+    let (follower_entered, follower_wait) = tokio::sync::oneshot::channel();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let origin = tokio::spawn(async move {
+        let (mut seed, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut seed).await.contains("bytes=0-7"));
+        write_gap_range(&mut seed, "0-7", "abcdefgh").await;
+
+        let (mut stalled, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut stalled).await.contains("bytes=8-15"));
+        leader_entered.send(()).unwrap();
+        let (mut replacement, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut replacement).await.contains("bytes=8-15"));
+        follower_entered.send(()).unwrap();
+        wait.await.unwrap();
+        write_gap_range(&mut replacement, "8-15", "ijklmnop").await;
+        drop(stalled);
+    });
+    let (_dir, address, _events, server) = start_proxy().await;
+    let mut seed = request_with_range(address, &source, Some("0-7")).await;
+    assert!(read_response(&mut seed).await.ends_with("abcdefgh"));
+
+    let mut first = request_with_range(address, &source, Some("1-")).await;
+    assert!(timeout(Duration::from_secs(1), read_headers(&mut first)).await.unwrap().starts_with("HTTP/1.1 206"));
+    timeout(Duration::from_secs(1), leader_wait).await.unwrap().unwrap();
+    let mut second = request_with_range(address, &source, Some("2-")).await;
+    assert!(timeout(Duration::from_secs(1), read_headers(&mut second)).await.unwrap().starts_with("HTTP/1.1 206"));
+    drop(first);
+    timeout(Duration::from_secs(2), follower_wait).await.unwrap().unwrap();
+
+    let mut third = request_with_range(address, &source, Some("3-")).await;
+    assert!(timeout(Duration::from_secs(1), read_headers(&mut third)).await.unwrap().starts_with("HTTP/1.1 206"));
+    release.send(()).unwrap();
+    assert_eq!(read_response(&mut second).await, "cdefghijklmnop");
+    assert_eq!(read_response(&mut third).await, "defghijklmnop");
+    origin.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_range_follower_takes_over_when_connected_leader_stalls_past_gap_wait_limit() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!("http://{}/video.mp4", upstream.local_addr().unwrap());
+    let (stalled_entered, stalled_wait) = tokio::sync::oneshot::channel();
+    let origin = tokio::spawn(async move {
+        let (mut seed, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut seed).await.contains("bytes=0-7"));
+        write_gap_range(&mut seed, "0-7", "abcdefgh").await;
+
+        // First leader stalls without responding while its client stays connected.
+        let (mut stalled, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut stalled).await.contains("bytes=8-15"));
+        stalled_entered.send(()).unwrap();
+
+        // After GAP_WAIT_LIMIT (5s), the follower becomes leader and fetches 8-15.
+        let (mut replacement, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut replacement).await.contains("bytes=8-15"));
+        write_gap_range(&mut replacement, "8-15", "ijklmnop").await;
+        drop(stalled);
+    });
+    let (_dir, address, _events, server) = start_proxy().await;
+    let mut seed = request_with_range(address, &source, Some("0-7")).await;
+    assert!(read_response(&mut seed).await.ends_with("abcdefgh"));
+
+    let mut first = request_with_range(address, &source, Some("1-")).await;
+    assert!(timeout(Duration::from_secs(1), read_headers(&mut first))
+        .await
+        .unwrap()
+        .starts_with("HTTP/1.1 206"));
+    timeout(Duration::from_secs(1), stalled_wait).await.unwrap().unwrap();
+
+    let mut second = request_with_range(address, &source, Some("2-")).await;
+    assert!(timeout(Duration::from_secs(1), read_headers(&mut second))
+        .await
+        .unwrap()
+        .starts_with("HTTP/1.1 206"));
+    let second_body = timeout(Duration::from_secs(8), async {
+        let mut body = Vec::new();
+        second.read_to_end(&mut body).await.unwrap();
+        String::from_utf8(body).unwrap()
+    })
+    .await
+    .expect("follower must take over after GAP_WAIT_LIMIT");
+    assert_eq!(second_body, "cdefghijklmnop");
+    drop(first);
+    origin.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn open_range_streams_multiple_gaps_lazily_in_order() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!("http://{}/video.mp4", upstream.local_addr().unwrap());
+    let (first_gap_seen, first_gap_wait) = tokio::sync::oneshot::channel();
+    let (release_first_gap, first_gap_release_wait) = tokio::sync::oneshot::channel();
+    let origin = tokio::spawn(async move {
+        for (range, data) in [("0-3", "abcd"), ("8-11", "ijkl")] {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            assert!(read_headers(&mut socket).await.contains(&format!("bytes={range}")));
+            write_gap_range(&mut socket, range, data).await;
+        }
+
+        let (mut gap1, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut gap1).await.contains("bytes=4-7"));
+        first_gap_seen.send(()).unwrap();
+        first_gap_release_wait.await.unwrap();
+        // Second gap must not be requested before the first gap is streamed.
+        assert!(timeout(Duration::from_millis(100), upstream.accept()).await.is_err());
+        write_gap_range(&mut gap1, "4-7", "efgh").await;
+
+        let (mut gap2, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut gap2).await.contains("bytes=12-15"));
+        write_gap_range(&mut gap2, "12-15", "mnop").await;
+    });
+    let (_dir, address, _events, server) = start_proxy().await;
+    for (range, expected) in [("0-3", "abcd"), ("8-11", "ijkl")] {
+        let mut seed = request_with_range(address, &source, Some(range)).await;
+        assert!(read_response(&mut seed).await.ends_with(expected));
+    }
+
+    let mut open = request_with_range(address, &source, Some("0-")).await;
+    let headers = timeout(Duration::from_secs(1), read_headers(&mut open))
+        .await
+        .expect("206 headers must not wait for origin gaps");
+    assert!(headers.starts_with("HTTP/1.1 206"));
+    timeout(Duration::from_secs(1), first_gap_wait).await.unwrap().unwrap();
+    release_first_gap.send(()).unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), read_response(&mut open)).await.unwrap(),
+        "abcdefghijklmnop"
+    );
+
+    let mut cached = request_with_range(address, &source, Some("0-")).await;
+    assert!(read_response(&mut cached).await.ends_with("abcdefghijklmnop"));
+    origin.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn open_range_stream_gap_etag_change_invalidates_and_recovers() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!("http://{}/video.mp4", upstream.local_addr().unwrap());
+    let origin = tokio::spawn(async move {
+        let (mut seed, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut seed).await.contains("bytes=0-7"));
+        write_gap_range(&mut seed, "0-7", "abcdefgh").await;
+
+        let (mut changed, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut changed).await.contains("bytes=8-15"));
+        changed.write_all(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 8-15/16\r\nContent-Length: 8\r\nETag: \"v2\"\r\nConnection: close\r\n\r\nIJKLMNOP",
+        ).await.unwrap();
+
+        let (mut recovery, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut recovery).await.contains("bytes=0-"));
+        recovery.write_all(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-15/16\r\nContent-Length: 16\r\nETag: \"v2\"\r\nConnection: close\r\n\r\nABCDEFGHIJKLMNOP",
+        ).await.unwrap();
+    });
+    let (_dir, address, _events, server) = start_proxy().await;
+    let mut seed = request_with_range(address, &source, Some("0-7")).await;
+    assert!(read_response(&mut seed).await.ends_with("abcdefgh"));
+
+    let mut first = request_with_range(address, &source, Some("0-")).await;
+    let headers = read_headers(&mut first).await;
+    assert!(headers.starts_with("HTTP/1.1 206"));
+    let mut partial = Vec::new();
+    let _ = first.read_to_end(&mut partial).await;
+    assert_eq!(partial, b"abcdefgh");
+
+    let mut second = request_with_range(address, &source, Some("0-")).await;
+    assert!(read_response(&mut second).await.ends_with("ABCDEFGHIJKLMNOP"));
+    origin.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bounded_range_follower_takes_over_when_connected_leader_stalls_past_gap_wait_limit() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!("http://{}/video.mp4", upstream.local_addr().unwrap());
+    let (stalled_headers_sent, stalled_wait) = tokio::sync::oneshot::channel();
+    let origin = tokio::spawn(async move {
+        for (range, bytes) in [("0-3", "abcd"), ("8-11", "ijkl")] {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            assert!(read_headers(&mut socket).await.contains(&format!("bytes={range}")));
+            socket.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range}/12\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n{bytes}").as_bytes()).await.unwrap();
+        }
+        // First leader receives 206 headers for 4-7, then its body stalls while connected.
+        let (mut stalled, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut stalled).await.contains("bytes=4-7"));
+        stalled.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/12\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n").await.unwrap();
+        stalled_headers_sent.send(()).unwrap();
+
+        // After GAP_WAIT_LIMIT (5s), the bounded-range follower takes over and fetches 4-7.
+        let (mut replacement, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut replacement).await.contains("bytes=4-7"));
+        replacement.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/12\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nefgh").await.unwrap();
+        drop(stalled);
+    });
+    let (_dir, address, _events, server) = start_proxy().await;
+    for (range, expected) in [("0-3", "abcd"), ("8-11", "ijkl")] {
+        let mut seed = request_with_range(address, &source, Some(range)).await;
+        assert!(read_response(&mut seed).await.ends_with(expected));
+    }
+
+    let mut first = request_with_range(address, &source, Some("1-8")).await;
+    assert!(timeout(Duration::from_secs(1), read_headers(&mut first)).await.unwrap().starts_with("HTTP/1.1 206"));
+    timeout(Duration::from_secs(1), stalled_wait).await.unwrap().unwrap();
+
+    let mut second = request_with_range(address, &source, Some("2-9")).await;
+    let second_headers = timeout(Duration::from_secs(1), read_headers(&mut second))
+        .await
+        .expect("bounded range with cached prefix must return 206 before gap takeover");
+    assert!(second_headers.starts_with("HTTP/1.1 206"), "{second_headers}");
+    let second_body = timeout(Duration::from_secs(8), async {
+        let mut body = Vec::new();
+        second.read_to_end(&mut body).await.unwrap();
+        String::from_utf8(body).unwrap()
+    })
+    .await
+    .expect("bounded-range follower must take over after GAP_WAIT_LIMIT");
+    assert_eq!(second_body, "cdefghij");
+    drop(first);
+    origin.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_waiters_do_not_cascade_takeover_a_fresh_gap_leader() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!("http://{}/video.mp4", upstream.local_addr().unwrap());
+    let (stalled_entered, stalled_wait) = tokio::sync::oneshot::channel();
+    let (release_replacement, replacement_wait) = tokio::sync::oneshot::channel();
+    let origin = tokio::spawn(async move {
+        let (mut seed, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut seed).await.contains("bytes=0-7"));
+        write_gap_range(&mut seed, "0-7", "abcdefgh").await;
+
+        let (mut stalled, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut stalled).await.contains("bytes=8-15"));
+        stalled_entered.send(()).unwrap();
+
+        // Only ONE replacement request should be sent for both waiting followers.
+        let (mut replacement, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut replacement).await.contains("bytes=8-15"));
+        replacement_wait.await.unwrap();
+        assert!(timeout(Duration::from_millis(150), upstream.accept()).await.is_err());
+        write_gap_range(&mut replacement, "8-15", "ijklmnop").await;
+        drop(stalled);
+    });
+    let (_dir, address, _events, server) = start_proxy().await;
+    let mut seed = request_with_range(address, &source, Some("0-7")).await;
+    assert!(read_response(&mut seed).await.ends_with("abcdefgh"));
+
+    let mut first = request_with_range(address, &source, Some("1-")).await;
+    assert!(timeout(Duration::from_secs(1), read_headers(&mut first)).await.unwrap().starts_with("HTTP/1.1 206"));
+    timeout(Duration::from_secs(1), stalled_wait).await.unwrap().unwrap();
+
+    let mut second = request_with_range(address, &source, Some("2-")).await;
+    let mut third = request_with_range(address, &source, Some("3-")).await;
+    assert!(timeout(Duration::from_secs(1), read_headers(&mut second)).await.unwrap().starts_with("HTTP/1.1 206"));
+    assert!(timeout(Duration::from_secs(1), read_headers(&mut third)).await.unwrap().starts_with("HTTP/1.1 206"));
+
+    // Wait past GAP_WAIT_LIMIT so one waiter takes over, then let the new leader finish cleanly.
+    tokio::time::sleep(Duration::from_millis(5300)).await;
+    release_replacement.send(()).unwrap();
+
+    let second_body = timeout(Duration::from_secs(4), async {
+        let mut body = Vec::new();
+        second.read_to_end(&mut body).await.unwrap();
+        String::from_utf8(body).unwrap()
+    })
+    .await
+    .unwrap();
+    let third_body = timeout(Duration::from_secs(4), async {
+        let mut body = Vec::new();
+        third.read_to_end(&mut body).await.unwrap();
+        String::from_utf8(body).unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(second_body, "cdefghijklmnop");
+    assert_eq!(third_body, "defghijklmnop");
+    drop(first);
+    origin.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn bounded_range_with_cached_prefix_returns_206_before_first_gap() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!("http://{}/video.mp4", upstream.local_addr().unwrap());
+    let (release_gap1, gap1_wait) = tokio::sync::oneshot::channel();
+    let origin = tokio::spawn(async move {
+        for (range, data) in [("0-3", "abcd"), ("8-11", "ijkl")] {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            assert!(read_headers(&mut socket).await.contains(&format!("bytes={range}")));
+            write_gap_range(&mut socket, range, data).await;
+        }
+
+        // First gap (4-7) is only opened after 206 headers reach the client;
+        // second gap (12-15) must NOT be opened until gap1 finishes.
+        let (mut gap1, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut gap1).await.contains("bytes=4-7"));
+        gap1_wait.await.unwrap();
+        assert!(timeout(Duration::from_millis(150), upstream.accept()).await.is_err());
+        write_gap_range(&mut gap1, "4-7", "efgh").await;
+
+        let (mut gap2, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut gap2).await.contains("bytes=12-15"));
+        write_gap_range(&mut gap2, "12-15", "mnop").await;
+    });
+    let (_dir, address, _events, server) = start_proxy().await;
+    for (range, expected) in [("0-3", "abcd"), ("8-11", "ijkl")] {
+        let mut seed = request_with_range(address, &source, Some(range)).await;
+        assert!(read_response(&mut seed).await.ends_with(expected));
+    }
+
+    let mut bounded = request_with_range(address, &source, Some("0-15")).await;
+    let headers = timeout(Duration::from_secs(1), read_headers(&mut bounded))
+        .await
+        .expect("bounded range with cached prefix must return 206 before gap1 responds");
+    assert!(headers.starts_with("HTTP/1.1 206"), "{headers}");
+    release_gap1.send(()).unwrap();
+    let mut body = Vec::new();
+    timeout(Duration::from_secs(3), bounded.read_to_end(&mut body))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(String::from_utf8(body).unwrap(), "abcdefghijklmnop");
+    origin.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leading_gap_bounded_range_waits_for_origin_headers_and_waiters_follow_takeover() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!("http://{}/video.mp4", upstream.local_addr().unwrap());
+    let (stalled_entered, stalled_wait) = tokio::sync::oneshot::channel();
+    let (release_replacement, replacement_wait) = tokio::sync::oneshot::channel();
+    let origin = tokio::spawn(async move {
+        let (mut seed, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut seed).await.contains("bytes=8-11"));
+        write_gap_range(&mut seed, "8-11", "ijkl").await;
+
+        // First leader stalls before sending headers for leading gap 4-7.
+        let (mut stalled, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut stalled).await.contains("bytes=4-7"));
+        stalled_entered.send(()).unwrap();
+
+        // After GAP_WAIT_LIMIT, one replacement request fetches 4-7 and the 3rd waiter
+        // follows it without issuing a duplicate full-range origin GET.
+        let (mut replacement, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut replacement).await.contains("bytes=4-7"));
+        replacement_wait.await.unwrap();
+        assert!(timeout(Duration::from_millis(150), upstream.accept()).await.is_err());
+        write_gap_range(&mut replacement, "4-7", "efgh").await;
+        drop(stalled);
+    });
+    let (_dir, address, _events, server) = start_proxy().await;
+    let mut seed = request_with_range(address, &source, Some("8-11")).await;
+    assert!(read_response(&mut seed).await.ends_with("ijkl"));
+
+    let mut first = request_with_range(address, &source, Some("4-11")).await;
+    timeout(Duration::from_secs(1), stalled_wait).await.unwrap().unwrap();
+    assert!(timeout(Duration::from_millis(150), read_headers(&mut first)).await.is_err());
+
+    let mut second = request_with_range(address, &source, Some("4-10")).await;
+    let mut third = request_with_range(address, &source, Some("4-9")).await;
+    tokio::time::sleep(Duration::from_millis(5300)).await;
+    release_replacement.send(()).unwrap();
+
+    let second_body = read_response(&mut second).await;
+    let third_body = read_response(&mut third).await;
+    assert!(second_body.starts_with("HTTP/1.1 206") && second_body.ends_with("efghijk"), "{second_body}");
+    assert!(third_body.starts_with("HTTP/1.1 206") && third_body.ends_with("efghij"), "{third_body}");
+    drop(first);
+    origin.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn superseded_gap_leader_late_416_does_not_invalidate_new_cache() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!("http://{}/video.mp4", upstream.local_addr().unwrap());
+    let (stalled_entered, stalled_wait) = tokio::sync::oneshot::channel();
+    let (replacement_done, replacement_done_wait) = tokio::sync::oneshot::channel();
+    let origin = tokio::spawn(async move {
+        let (mut seed, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut seed).await.contains("bytes=0-3"));
+        write_gap_range(&mut seed, "0-3", "abcd").await;
+
+        let (mut stalled, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut stalled).await.contains("bytes=4-7"));
+        stalled_entered.send(()).unwrap();
+
+        let (mut replacement, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut replacement).await.contains("bytes=4-7"));
+        write_gap_range(&mut replacement, "4-7", "efgh").await;
+        replacement_done_wait.await.unwrap();
+
+        // Superseded leader finally returns 416; cache must stay intact.
+        stalled
+            .write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(timeout(Duration::from_millis(200), upstream.accept()).await.is_err());
+    });
+    let (_dir, address, _events, server) = start_proxy().await;
+    let mut seed = request_with_range(address, &source, Some("0-3")).await;
+    assert!(read_response(&mut seed).await.ends_with("abcd"));
+
+    let mut first = request_with_range(address, &source, Some("1-7")).await;
+    assert!(timeout(Duration::from_secs(1), read_headers(&mut first)).await.unwrap().starts_with("HTTP/1.1 206"));
+    timeout(Duration::from_secs(1), stalled_wait).await.unwrap().unwrap();
+
+    let mut second = request_with_range(address, &source, Some("2-7")).await;
+    assert!(timeout(Duration::from_secs(1), read_headers(&mut second)).await.unwrap().starts_with("HTTP/1.1 206"));
+    let second_body = timeout(Duration::from_secs(8), async {
+        let mut body = Vec::new();
+        second.read_to_end(&mut body).await.unwrap();
+        String::from_utf8(body).unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(second_body, "cdefgh");
+    replacement_done.send(()).unwrap();
+    let mut leftover = Vec::new();
+    let _ = timeout(Duration::from_secs(2), first.read_to_end(&mut leftover)).await;
+
+    let mut third = request_with_range(address, &source, Some("0-7")).await;
+    let third_response = read_response(&mut third).await;
+    assert!(third_response.ends_with("\r\n\r\nabcdefgh"), "{third_response}");
+    origin.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn superseded_gap_leader_releases_quota_at_exact_file_capacity() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!("http://{}/video.mp4", upstream.local_addr().unwrap());
+    let (stalled_first_byte, stalled_wait) = tokio::sync::oneshot::channel();
+    let (replacement_done, replacement_done_wait) = tokio::sync::oneshot::channel();
+    let origin = tokio::spawn(async move {
+        for (range, bytes) in [("0-3", "abcd"), ("8-11", "ijkl")] {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            assert!(read_headers(&mut socket).await.contains(&format!("bytes={range}")));
+            socket.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range}/12\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n{bytes}").as_bytes()).await.unwrap();
+        }
+
+        // First leader receives headers + first byte ("e"), creating a StagedInterval
+        // that reserves 4 bytes at exact capacity 12, then stalls while connected.
+        let (mut stalled, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut stalled).await.contains("bytes=4-7"));
+        stalled
+            .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/12\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\ne")
+            .await
+            .unwrap();
+        stalled_first_byte.send(()).unwrap();
+
+        // Replacement leader takes over after GAP_WAIT_LIMIT, gets the freed quota,
+        // and commits 4-7 while the old writer is still alive.
+        let (mut replacement, _) = upstream.accept().await.unwrap();
+        assert!(read_headers(&mut replacement).await.contains("bytes=4-7"));
+        replacement
+            .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/12\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nefgh")
+            .await
+            .unwrap();
+        replacement_done_wait.await.unwrap();
+        assert!(timeout(Duration::from_millis(200), upstream.accept()).await.is_err());
+        drop(stalled);
+    });
+    let (_dir, address, _events, server) = start_proxy_with_capacity(12).await;
+    for (range, expected) in [("0-3", "abcd"), ("8-11", "ijkl")] {
+        let mut seed = request_with_range(address, &source, Some(range)).await;
+        assert!(read_response(&mut seed).await.ends_with(expected));
+    }
+
+    let mut first = request_with_range(address, &source, Some("1-8")).await;
+    assert!(timeout(Duration::from_secs(1), read_headers(&mut first)).await.unwrap().starts_with("HTTP/1.1 206"));
+    timeout(Duration::from_secs(1), stalled_wait).await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut second = request_with_range(address, &source, Some("2-9")).await;
+    assert!(timeout(Duration::from_secs(1), read_headers(&mut second)).await.unwrap().starts_with("HTTP/1.1 206"));
+    let second_body = timeout(Duration::from_secs(8), async {
+        let mut body = Vec::new();
+        second.read_to_end(&mut body).await.unwrap();
+        String::from_utf8(body).unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(second_body, "cdefghij");
+
+    // While `first` is still open and stalled, `third` must hit cache completely.
+    let mut third = request_with_range(address, &source, Some("0-11")).await;
+    let third_response = read_response(&mut third).await;
+    assert!(third_response.ends_with("\r\n\r\nabcdefghijkl"), "{third_response}");
+    replacement_done.send(()).unwrap();
+    drop(first);
+    origin.await.unwrap();
+    server.abort();
 }
 
 #[tokio::test]
@@ -132,14 +744,13 @@ async fn concurrent_requests_charge_shared_origin_bytes_once() {
         .await
         .unwrap();
     let mut second = request_with_range(address, &source, Some("2-9")).await;
-    assert!(
-        timeout(Duration::from_millis(100), read_headers(&mut second))
-            .await
-            .is_err()
-    );
+    let second_headers = timeout(Duration::from_secs(1), read_headers(&mut second))
+        .await
+        .unwrap();
+    assert!(second_headers.starts_with("HTTP/1.1 206"), "{second_headers}");
     release.send(()).unwrap();
     assert_eq!(read_response(&mut first).await, "bcdefghi");
-    assert!(read_response(&mut second).await.ends_with("cdefghij"));
+    assert_eq!(read_response(&mut second).await, "cdefghij");
 
     let mut totals = Vec::new();
     for _ in 0..2 {
@@ -328,11 +939,38 @@ async fn start_proxy() -> (
     rs_proxy_cache::events::EventReceiver,
     tokio::task::JoinHandle<std::io::Result<()>>,
 ) {
+    start_proxy_for_hosts("127.0.0.1").await
+}
+
+async fn start_proxy_with_capacity(capacity: u64) -> (
+    tempfile::TempDir,
+    std::net::SocketAddr,
+    rs_proxy_cache::events::EventReceiver,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    start_proxy_with("127.0.0.1", capacity).await
+}
+
+async fn start_proxy_for_hosts(hosts: &str) -> (
+    tempfile::TempDir,
+    std::net::SocketAddr,
+    rs_proxy_cache::events::EventReceiver,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    start_proxy_with(hosts, 1024 * 1024).await
+}
+
+async fn start_proxy_with(hosts: &str, capacity: u64) -> (
+    tempfile::TempDir,
+    std::net::SocketAddr,
+    rs_proxy_cache::events::EventReceiver,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
     let directory = tempfile::tempdir().unwrap();
     let playback = Arc::new(
         Playback::new(
-            Cache::open(directory.path().to_owned(), 1024 * 1024, "").unwrap(),
-            Origin::new(Origin::parse_hosts("127.0.0.1").unwrap(), true).unwrap(),
+            Cache::open(directory.path().to_owned(), capacity, "").unwrap(),
+            Origin::new(Origin::parse_hosts(hosts).unwrap(), true).unwrap(),
         )
         .with_fast_metrics(),
     );
@@ -606,6 +1244,8 @@ async fn hls_reports_origin_body_wait_separately_from_proxy_output() {
     let (_dir, address, mut events, server) = start_proxy().await;
     let mut socket = request(address, &source).await;
     assert!(read_response(&mut socket).await.starts_with("HTTP/1.1 200"));
+    let first_byte = next_event(&mut events, "origin_first_byte").await;
+    assert!(first_byte.payload["firstByteElapsedMs"].as_u64().unwrap() >= 100);
     let response = next_event(&mut events, "response").await;
     let finished = next_event(&mut events, "request_finished").await;
     let origin_body_ms = finished.payload["originBodyElapsedMs"].as_u64().unwrap();
@@ -716,6 +1356,120 @@ async fn origin_http_failures_are_distinct_from_proxy_responses() {
     let error = next_event(&mut events, "error").await;
     assert_eq!(error.payload["code"], "http_error");
     assert_eq!(error.payload["httpStatus"], 405);
+    origin.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn send_remote_backpressure_does_not_count_as_origin_body_elapsed() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!("http://{}/video.mp4", upstream.local_addr().unwrap());
+    let chunk = "a".repeat(128 * 1024);
+    let chunks = 64;
+    let total = chunk.len() * chunks;
+    let (write_finished, write_finished_rx) = tokio::sync::oneshot::channel();
+    let origin = tokio::spawn(async move {
+        let (mut socket, _) = upstream.accept().await.unwrap();
+        read_headers(&mut socket).await;
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        for _ in 0..chunks {
+            socket.write_all(chunk.as_bytes()).await.unwrap();
+        }
+        let _ = write_finished.send(std::time::Instant::now());
+    });
+    let (_dir, address, mut events, server) = start_proxy().await;
+    let mut socket = request(address, &source).await;
+    let headers = read_headers(&mut socket).await;
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    // Pause client reads for 450ms; 8 MiB exceeds socket/channel buffers so origin writes stall.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let resume_at = std::time::Instant::now();
+    let mut body = Vec::new();
+    timeout(Duration::from_secs(5), socket.read_to_end(&mut body))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(body.len(), total);
+    let write_done_at = write_finished_rx.await.unwrap();
+    assert!(
+        write_done_at >= resume_at,
+        "origin write must be stalled by downstream backpressure until client resumes reading"
+    );
+
+    let finished = next_event(&mut events, "request_finished").await;
+    assert_eq!(finished.payload["reason"], "success");
+    let body_elapsed_ms = finished.payload["originBodyElapsedMs"].as_u64().unwrap();
+    assert!(
+        body_elapsed_ms < 250,
+        "client backpressure must not inflate originBodyElapsedMs: {body_elapsed_ms}ms"
+    );
+    origin.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn wait_whole_follows_active_writer_past_single_stall_window() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!("http://{}/video.mp4", upstream.local_addr().unwrap());
+    let (headers_sent, headers_wait) = tokio::sync::oneshot::channel();
+    let origin = tokio::spawn(async move {
+        let (mut socket, _) = upstream.accept().await.unwrap();
+        read_headers(&mut socket).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        headers_sent.send(()).unwrap();
+        // Drip 10 bytes over ~500ms (> 2x the 200ms stall limit) while making steady progress.
+        for byte in b"0123456789" {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            socket.write_all(&[*byte]).await.unwrap();
+        }
+        assert!(timeout(Duration::from_millis(150), upstream.accept()).await.is_err());
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let playback = Arc::new(
+        Playback::new(
+            Cache::open(directory.path().to_owned(), 1024 * 1024, "").unwrap(),
+            Origin::new(Origin::parse_hosts("127.0.0.1").unwrap(), true).unwrap(),
+        )
+        .with_fast_metrics()
+        .with_whole_stall_limit(Duration::from_millis(200)),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = playback.clone();
+    let server = tokio::spawn(rs_proxy_cache::serve(listener, app));
+
+    let mut client = request(address, &source).await;
+    assert!(read_headers(&mut client).await.starts_with("HTTP/1.1 200"));
+    headers_wait.await.unwrap();
+
+    // Concurrent wait_whole must keep waiting while the active writer makes progress.
+    let waiter = playback.clone();
+    let wait_source = source.clone();
+    let wait_task = tokio::spawn(async move {
+        waiter
+            .wait_whole(&rs_proxy_cache::cache::key(&wait_source))
+            .await
+    });
+    let mut body = Vec::new();
+    client.read_to_end(&mut body).await.unwrap();
+    assert_eq!(body, b"0123456789");
+    assert!(
+        wait_task.await.unwrap(),
+        "wait_whole must succeed when the active writer makes steady progress"
+    );
     origin.await.unwrap();
     server.abort();
 }

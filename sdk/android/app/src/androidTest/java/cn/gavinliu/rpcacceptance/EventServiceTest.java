@@ -5,8 +5,10 @@ import android.content.Context;
 import android.os.SystemClock;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
+import androidx.test.filters.SdkSuppress;
 import cn.gavinliu.rsproxycache.ProxyCacheClient;
 import java.io.DataInputStream;
+import java.io.File;
 import java.io.IOException;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -96,6 +98,45 @@ public class EventServiceTest {
             readRange(client.playbackUrl(source));
             assertTrue("The log stream must continue after the first acknowledgement",
                     logs.await(10, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    @SdkSuppress(minSdkVersion = 29)
+    public void bindingCanCompleteWhileAppMainThreadIsWaiting() {
+        ExecutorService callers = Executors.newSingleThreadExecutor();
+        try {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+                Future<String> address = callers.submit(() -> {
+                    try (ProxyCacheClient client = new ProxyCacheClient(app)) {
+                        return client.playbackUrl(source);
+                    }
+                });
+                try {
+                    assertTrue(address.get(3, TimeUnit.SECONDS).startsWith("http://127.0.0.1:"));
+                } catch (Exception failure) {
+                    throw new AssertionError("Service binding depended on the app main thread", failure);
+                } finally {
+                    address.cancel(true);
+                }
+            });
+        } finally {
+            callers.shutdownNow();
+        }
+    }
+
+    @Test public void clearAllCacheStopsTheProxyAndRemovesItsStagingFiles() throws Exception {
+        try (ProxyCacheClient client = new ProxyCacheClient(app)) {
+            client.clearAllCache();
+            String first = client.playbackUrl(source);
+            File internal = new File(new File(app.getCacheDir(), directory), ".rpc");
+            File staged = new File(internal, ".rpc-stage-acceptance");
+            assertTrue(staged.createNewFile());
+
+            client.clearAllCache();
+
+            assertFalse(staged.exists());
+            assertNotEquals(first, client.playbackUrl(source));
         }
     }
 

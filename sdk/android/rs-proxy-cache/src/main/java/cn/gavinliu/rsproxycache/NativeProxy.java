@@ -17,6 +17,7 @@ final class NativeProxy {
                                      byte[] headers, byte[] scope);
     static native String nativePlaybackUrl(byte[] source);
     static native String nativeCacheStatus(byte[] source);
+    static native String nativeClearAllCache(byte[] directory, byte[] scope);
     static native String nativeDownloadStart(byte[] source, long bandwidth);
     static native String nativeDownloadProgress(byte[] source);
     static native String nativeDownloadCancel(byte[] source);

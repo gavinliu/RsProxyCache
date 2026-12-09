@@ -60,7 +60,9 @@ HLS 的完成状态取决于本地已发布播放列表及它引用的资源。`
 | 事件 `type` | `payload` 主要字段 |
 |---|---|
 | `request_started` | `method`、`category`、`range` |
-| `origin_response` | 单次回源的 `url`、`httpStatus`、`hop`、`headersElapsedMs` |
+| `origin_response` | 一次回源的 `url`、`httpStatus`、`hop`、`originAttemptId`、`headersElapsedMs` 和分阶段耗时 |
+| `origin_timing_failed` | 响应头前失败的 `url`、`hop`、`originAttemptId`、`stage`、`timedOut`、`elapsedMs` 和分阶段耗时 |
+| `origin_first_byte` | 首次读取非空回源响应体的 `url`、`hop`、`originAttemptId`、`firstByteElapsedMs` |
 | `redirect` | `httpStatus`、`hop`、`fromUrl`、`toUrl`、`targetHost`、`allowed` |
 | `response` | 代理返回的 `httpStatus`、`contentLength`、`contentRange`、`contentType`、`headersElapsedMs`、`originBodyElapsedMs` |
 | `origin_bytes` | `deltaBytes`、`totalBytes`、`bytesPerSecond` |
@@ -77,6 +79,17 @@ HLS 的完成状态取决于本地已发布播放列表及它引用的资源。`
 回源速率单位为字节/秒，耗时单位为毫秒。`originBodyElapsedMs` 是等待回源响应体的累计耗时，
 `bodyElapsedMs` 从代理响应头就绪开始计时。终态和失败事件提供当时的累计值。响应事件只包含
 在响应头就绪前已记录的回源读体耗时。未读取回源响应体时，`originBodyElapsedMs` 为 `null`。
+
+`originAttemptId` 在同一 `requestId` 内从 1 开始递增，用于关联同一次回源的响应头和首字节。
+`hop` 从 0 开始，每次重定向递增。回源阶段耗时包括 `dnsElapsedMs`（等待系统解析），
+`tcpElapsedMs`（尝试连接已批准地址），`tlsElapsedMs`（TLS 握手）和
+`requestHeadersElapsedMs`（HTTP 请求至响应头就绪）。未执行的阶段为 `null`，例如 IP 字面量
+跳过 DNS，HTTP 跳过 TLS。系统可能从缓存返回 DNS 结果，耗时不足 1 ms 时为 0。
+
+回源失败的 `stage` 为 `dns`、`address_filter`、`tcp`、`tls` 或 `request_headers`。
+失败或超时的活动阶段记录截至失败的耗时。`headersElapsedMs` 和 `firstByteElapsedMs`
+均从该次回源开始计时。实际读到响应体才发送首字节事件，纯缓存命中不产生回源事件。
+
 默认每 1000 ms 汇总一次字节统计。
 Android 调用 `client.setMetricsIntervalMs(500)`，HarmonyOS 调用 `ProxyCache.setMetricsIntervalMs(500)`，
 iOS CocoaPods 调用 `client.setMetricsIntervalMs(500)`，iOS C 接口调用 `rpc_set_metrics_interval_ms(500)`。
@@ -159,6 +172,7 @@ SDK 通过显式 Intent 和 `BIND_AUTO_CREATE` 绑定 App 私有的 `:rsproxycac
 Media3 播放 HLS 需要加入与播放器版本一致的 `media3-exoplayer-hls`。如果源地址没有 `.m3u8` 后缀，使用 `MediaItem.Builder().setUri(address).setMimeType(MimeTypes.APPLICATION_M3U8)` 传给播放器。HLS 的子列表、分片和密钥如果来自其他域名，也需在启动时配置其源站白名单。
 
 在协程以外使用时，可在工作线程直接调用 `client.playbackUrl(sourceUrl)`。服务启动或签发地址失败时该方法抛出异常，HTTP 播放错误由播放器报告。
+Android 10（API 29）及以上版本在 SDK 后台线程处理 Service 绑定回调，重新连接通知仍在主线程交付。
 
 ### Media3 验收
 
@@ -283,6 +297,14 @@ AVPlayer 可直接播放 HLS；源地址没有 `.m3u8` 后缀时由代理按源�
 
 请求头的值按凭据处理，避免写入日志。代理管理的请求头不可覆盖：`Host`、`Range`、`Accept-Encoding`、条件请求头（`If-*`）以及 `Connection`、`Content-Length`、`Transfer-Encoding` 等逐跳头，配置它们时启动失败。
 
+
+## 清理磁盘缓存
+
+清理范围是指定目录内的单个缓存作用域。已记录的缓存和未完成的暂存文件会被清除，其他作用域和非缓存文件会保留。
+
+- Android 在工作线程调用 `client.clearAllCache()`。Service 会先停止当前代理和在途下载，再清理已配置的作用域。下一次取址会重新启动代理，之前签发的地址失效。
+- iOS 先关闭代理，再在后台调用 `client.clearAllCache(directory:cacheScope:)`。C 接口为 `rpc_clear_all_cache(directory, scope)`，成功返回 `NULL`，错误字符串用 `rpc_free_string` 释放。
+- HarmonyOS 先关闭代理，再在后台线程调用 `ProxyCache.clearAllCache(cacheDirectory, cacheScope?)`。
 
 ## 主动离线下载
 

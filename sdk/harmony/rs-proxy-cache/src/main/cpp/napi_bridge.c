@@ -12,6 +12,7 @@ extern char *rpc_download_progress(const char *);
 extern char *rpc_cache_status(const char *);
 extern char *rpc_download_cancel(const char *);
 extern void rpc_close(void);
+extern char *rpc_clear_all_cache(const char *, const char *);
 extern void rpc_free_string(char *);
 extern void rpc_ohos_enable_acceptance_log(void);
 
@@ -179,6 +180,38 @@ static napi_value close_proxy(napi_env env, napi_callback_info info) {
     return undefined;
 }
 
+static napi_value clear_all_cache(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    if (argc < 1) {
+        napi_throw_type_error(env, NULL, "expected directory");
+        return NULL;
+    }
+    char *directory = utf8_arg(env, args[0]);
+    if (!directory) {
+        napi_throw_type_error(env, NULL, "directory must be a string");
+        return NULL;
+    }
+    char *scope = NULL;
+    if (argc > 1) {
+        napi_valuetype type = napi_undefined;
+        napi_typeof(env, args[1], &type);
+        if (type != napi_undefined && type != napi_null) {
+            scope = utf8_arg(env, args[1]);
+            if (!scope) {
+                free(directory);
+                napi_throw_type_error(env, NULL, "cache scope must be a string");
+                return NULL;
+            }
+        }
+    }
+    char *error = rpc_clear_all_cache(directory, scope);
+    free(directory);
+    free(scope);
+    return string_or_null(env, error);
+}
+
 /* Opt-in: installs the process-wide acceptance hilog subscriber. The SDK does
  * not call this by default, so normal consumers get no global subscriber. */
 static napi_value enable_acceptance_log(napi_env env, napi_callback_info info) {
@@ -327,6 +360,7 @@ static napi_value init(napi_env env, napi_value exports) {
         {"downloadProgress", NULL, download_progress, NULL, NULL, NULL, napi_default, NULL},
         {"downloadCancel", NULL, download_cancel, NULL, NULL, NULL, napi_default, NULL},
         {"close", NULL, close_proxy, NULL, NULL, NULL, napi_default, NULL},
+        {"clearAllCache", NULL, clear_all_cache, NULL, NULL, NULL, napi_default, NULL},
         {"enableAcceptanceLog", NULL, enable_acceptance_log, NULL, NULL, NULL, napi_default, NULL},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);

@@ -18,15 +18,16 @@ async fn main() -> Result<()> {
     let command = args.next();
     if command
         .as_deref()
-        .is_some_and(|command| !matches!(command, "serve" | "clear"))
+        .is_some_and(|command| !matches!(command, "serve" | "clear" | "clear-all"))
     {
-        bail!("usage: rs-proxy-cache [serve | clear SOURCE_URL]");
+        bail!("usage: rs-proxy-cache [serve | clear SOURCE_URL | clear-all]");
     }
     let dir = PathBuf::from(setting("RPC_CACHE_DIR", "./cache"));
     let scope = setting("RPC_CACHE_SCOPE", "");
-    let capacity = setting("RPC_CACHE_BYTES", "10737418240")
-        .parse::<u64>()
-        .context("invalid RPC_CACHE_BYTES")?;
+    if command.as_deref() == Some("clear-all") {
+        ensure!(args.next().is_none(), "unexpected argument");
+        return cache::Cache::clear_all(&dir, &scope);
+    }
     if command.as_deref() == Some("clear") {
         let source = args
             .next()
@@ -37,6 +38,9 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     ensure!(args.next().is_none(), "unexpected argument");
+    let capacity = setting("RPC_CACHE_BYTES", "10737418240")
+        .parse::<u64>()
+        .context("invalid RPC_CACHE_BYTES")?;
 
     let hosts = origin::Origin::parse_hosts(&setting("RPC_ORIGIN_HOSTS", ""))
         .context("invalid RPC_ORIGIN_HOSTS")?;

@@ -73,6 +73,19 @@ public final class ProxyCacheService extends Service {
             return run(false, () -> NativeProxy.nativeCacheStatus(NativeProxy.utf8(source)));
         }
 
+        @Override public String clearAllCache() {
+            return onWorker(() -> {
+                ProxyCacheConfig config = configuration();
+                byte[] directory = NativeProxy.utf8(config.directory);
+                byte[] scope = NativeProxy.utf8(config.scope);
+                if (activeConfig != null) {
+                    NativeProxy.close();
+                    activeConfig = null;
+                }
+                return NativeProxy.nativeClearAllCache(directory, scope);
+            });
+        }
+
         @Override public String downloadProgress(String source) {
             return run(false, () -> NativeProxy.nativeDownloadProgress(NativeProxy.utf8(source)));
         }
@@ -339,25 +352,33 @@ public final class ProxyCacheService extends Service {
             return result;
         }
 
+        private ProxyCacheConfig configuration() {
+            if (detached) throw new IllegalStateException("Proxy connection closed");
+            if (!(getApplication() instanceof ProxyCacheConfig.Provider)) {
+                throw new IllegalStateException("Application must implement ProxyCacheConfig.Provider");
+            }
+            ProxyCacheConfig config = ((ProxyCacheConfig.Provider)getApplication()).proxyCacheConfig();
+            if (activeConfig != null && !activeConfig.matches(config)) {
+                throw new IllegalStateException("Proxy configuration changed; release all cache clients and rebind");
+            }
+            return config;
+        }
+
         private String run(boolean start, Callable<String> operation) {
-            Callable<String> work = () -> {
-                if (detached) throw new IllegalStateException("Proxy connection closed");
-                if (!(getApplication() instanceof ProxyCacheConfig.Provider)) {
-                    throw new IllegalStateException("Application must implement ProxyCacheConfig.Provider");
-                }
-                ProxyCacheConfig.Provider provider = (ProxyCacheConfig.Provider)getApplication();
-                ProxyCacheConfig config = provider.proxyCacheConfig();
+            return onWorker(() -> {
+                ProxyCacheConfig config = configuration();
                 if (activeConfig == null && start) {
                     String error = NativeProxy.nativeStart(NativeProxy.utf8(config.directory), config.capacity,
                             NativeProxy.utf8(config.hosts), NativeProxy.utf8(config.headers),
                             NativeProxy.utf8(config.scope));
                     if (error != null) throw new IllegalStateException(error);
                     activeConfig = config;
-                } else if (activeConfig != null && !activeConfig.matches(config)) {
-                    throw new IllegalStateException("Proxy configuration changed; release all cache clients and rebind");
                 }
                 return activeConfig == null ? null : operation.call();
-            };
+            });
+        }
+
+        private String onWorker(Callable<String> work) {
             try {
                 return WORKER.submit(work).get();
             } catch (InterruptedException e) {

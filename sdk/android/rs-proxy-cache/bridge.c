@@ -7,6 +7,7 @@ extern char *rpc_playback_url(const char *);
 extern char *rpc_download_start(const char *, uint64_t);
 extern char *rpc_download_progress(const char *);
 extern char *rpc_cache_status(const char *);
+extern char *rpc_clear_all_cache(const char *, const char *);
 extern char *rpc_download_cancel(const char *);
 extern void rpc_close(void);
 extern void rpc_free_string(char *);
@@ -78,6 +79,18 @@ JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_nativePlayba
 
 JNIEXPORT void JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_close(JNIEnv *env, jclass type) {
     rpc_close();
+}
+
+JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_nativeClearAllCache(
+        JNIEnv *env, jclass type, jbyteArray directory, jbyteArray scope) {
+    if (!directory) return NULL;
+    jbyte *path = (*env)->GetByteArrayElements(env, directory, NULL);
+    if (!path) return NULL;
+    jbyte *label = scope ? (*env)->GetByteArrayElements(env, scope, NULL) : NULL;
+    char *error = (!scope || label) ? rpc_clear_all_cache((const char *)path, (const char *)label) : NULL;
+    if (label) (*env)->ReleaseByteArrayElements(env, scope, label, JNI_ABORT);
+    (*env)->ReleaseByteArrayElements(env, directory, path, JNI_ABORT);
+    return java_string(env, error);
 }
 
 JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_nativeDownloadStart(

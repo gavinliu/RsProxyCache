@@ -20,7 +20,7 @@ use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncSeekExt, SeekFrom},
     sync::{OwnedMutexGuard, mpsc, watch},
-    time::timeout,
+    time::{timeout, timeout_at},
 };
 
 use tracing::Instrument;
@@ -30,7 +30,7 @@ use crate::{
     event_queue::Hub,
     events::{self, EventReceiver, Failure, InFlight, RequestEvents},
     hls::{self, Resource},
-    origin::{FinalTarget, FinalUrl, Origin, TIMEOUT},
+    origin::{FinalTarget, FinalUrl, Origin, OriginBody, TIMEOUT},
     range::{self, Requested},
 };
 
@@ -69,6 +69,7 @@ pub struct Playback {
     request_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     gaps: Mutex<HashMap<GapKey, Weak<GapFlight>>>,
     whole_flights: Mutex<HashMap<String, Weak<WholeFlight>>>,
+    whole_stall_limit: Duration,
 }
 
 enum BodyWriter {
@@ -88,25 +89,29 @@ enum Part {
         span: Range<u64>,
         entry: Arc<Entry>,
     },
+    Gap {
+        span: Range<u64>,
+        version: Arc<CacheVersion>,
+    },
     RemoteRange {
-        body: Incoming,
+        body: OriginBody,
         span: Range<u64>,
         version: Option<Arc<CacheVersion>>,
         flight: Option<GapLeader>,
     },
     RemoteWhole {
-        body: Incoming,
+        body: OriginBody,
         length: Option<u64>,
         writer: Option<Box<WholeWriter>>,
         flight: Option<WholeLeader>,
     },
     Passthrough {
-        body: Incoming,
+        body: OriginBody,
         length: Option<u64>,
     },
 }
 
-#[derive(Eq, Hash, PartialEq)]
+#[derive(Clone, Eq, Hash, PartialEq)]
 struct GapKey {
     version: u64,
     span: Range<u64>,
@@ -123,26 +128,65 @@ enum GapOutcome {
 
 struct GapFlight {
     completion: watch::Sender<Option<GapOutcome>>,
+    superseded: watch::Sender<bool>,
+    lease: Arc<cache::QuotaLease>,
 }
 
 struct GapLeader(Arc<GapFlight>);
 
 impl GapLeader {
     fn finish(&self, outcome: GapOutcome) {
-        self.0.completion.send_replace(Some(outcome));
+        self.0.finish(outcome);
+    }
+
+    fn is_superseded(&self) -> bool {
+        self.0.lease.is_revoked()
+    }
+
+    fn subscribe_superseded(&self) -> watch::Receiver<bool> {
+        self.0.superseded.subscribe()
+    }
+
+    fn quota_lease(&self) -> Arc<cache::QuotaLease> {
+        self.0.lease.clone()
     }
 }
 
 impl Drop for GapLeader {
     fn drop(&mut self) {
-        self.0.completion.send_if_modified(|outcome| {
-            if outcome.is_some() {
+        self.finish(GapOutcome::Retry);
+    }
+}
+
+impl GapFlight {
+    fn finish(&self, outcome: GapOutcome) {
+        self.completion.send_if_modified(|current| {
+            if current.is_some() {
                 return false;
             }
-            *outcome = Some(GapOutcome::Retry);
+            *current = Some(outcome);
             true
         });
     }
+
+    fn supersede(&self) {
+        self.lease.revoke();
+        self.superseded.send_replace(true);
+    }
+}
+
+const GAP_WAIT_LIMIT: Duration = Duration::from_secs(5);
+const MAX_GAP_RETRIES: u8 = 8;
+
+#[derive(Clone, Copy)]
+enum GapPolicy {
+    EagerAll,
+    DeferAfterLeading,
+}
+
+enum GapResolution {
+    Leader(GapLeader),
+    Finished(GapOutcome),
 }
 
 enum GapClaim {
@@ -150,18 +194,34 @@ enum GapClaim {
     Waiting(watch::Receiver<Option<GapOutcome>>),
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum WholeState {
+    Writing(u64),
+    Done,
+}
+
 /// Tracks an in-flight whole-file cache write so concurrent requests for the
 /// same representation do not stage duplicate copies against the capacity.
 struct WholeFlight {
     metadata: Metadata,
-    completion: watch::Sender<bool>,
+    state: watch::Sender<WholeState>,
 }
 
 struct WholeLeader(Arc<WholeFlight>);
 
+impl WholeLeader {
+    fn note_progress(&self) {
+        self.0.state.send_modify(|state| {
+            if let WholeState::Writing(count) = state {
+                *count = count.wrapping_add(1);
+            }
+        });
+    }
+}
+
 impl Drop for WholeLeader {
     fn drop(&mut self) {
-        self.0.completion.send_replace(true);
+        self.0.state.send_replace(WholeState::Done);
     }
 }
 
@@ -179,6 +239,7 @@ impl Playback {
             request_locks: Mutex::default(),
             gaps: Mutex::default(),
             whole_flights: Mutex::default(),
+            whole_stall_limit: TIMEOUT,
         }
     }
 
@@ -190,6 +251,12 @@ impl Playback {
     /// Use a 500 ms reporting interval instead of the default 1000 ms.
     pub fn with_fast_metrics(self) -> Self {
         self.events.set_fast_metrics(true);
+        self
+    }
+
+    /// Override how long `wait_whole` tolerates zero progress from an active whole-file writer.
+    pub fn with_whole_stall_limit(mut self, limit: Duration) -> Self {
+        self.whole_stall_limit = limit;
         self
     }
 
@@ -334,13 +401,13 @@ impl Playback {
         if resource == Some(Resource::Playlist)
             || (resource.is_none() && hls::playlist_path(uri.path()))
         {
-            let origin = self.origin.fetch(source, Method::GET, None).await?;
+            let origin = self.origin.fetch_observed(source, Method::GET, None).await?;
             return self.playlist(entry, source, origin, head).await;
         }
         if resource == Some(Resource::Key) {
             let origin = self
                 .origin
-                .fetch(source, request.method().clone(), None)
+                .fetch_observed(source, request.method().clone(), None)
                 .await?;
             return self.key(origin, head).await;
         }
@@ -381,12 +448,12 @@ impl Playback {
                 tracing::debug!("cached metadata hit");
                 return media_response(requested, 0..metadata.size, &metadata, empty());
             }
-            let origin = self.origin.fetch(source, Method::HEAD, None).await?;
+            let origin = self.origin.fetch_observed(source, Method::HEAD, None).await?;
             if resource.is_none()
                 && origin.status().is_success()
                 && hls::playlist_type(origin.headers())
             {
-                let origin = self.origin.fetch(source, Method::GET, None).await?;
+                let origin = self.origin.fetch_observed(source, Method::GET, None).await?;
                 return self.playlist(entry, source, origin, true).await;
             }
             return relay_headers(origin.status(), origin.headers(), empty());
@@ -397,7 +464,11 @@ impl Playback {
             && !bypass_cache
         {
             if let Some(span) = requested.resolve(metadata.size) {
-                match self.prepare(source, &key, span.clone(), metadata).await? {
+                let gap_policy = match requested {
+                    Requested::Whole => GapPolicy::EagerAll,
+                    Requested::From(..) | Requested::Suffix(..) => GapPolicy::DeferAfterLeading,
+                };
+                match self.prepare(source, &key, span.clone(), metadata, gap_policy).await? {
                     Prepared::Parts(parts) => {
                         let hold = if parts.iter().all(|part| matches!(part, Part::Local { .. })) {
                             None
@@ -426,7 +497,7 @@ impl Playback {
         let upstream = requested.upstream();
         let mut origin = self
             .origin
-            .fetch(
+            .fetch_observed(
                 source,
                 Method::GET,
                 (!without_range).then_some(upstream.as_str()),
@@ -445,7 +516,7 @@ impl Playback {
                 _ => false,
             };
         if retry_without_range {
-            origin = self.origin.fetch(source, Method::GET, None).await?;
+            origin = self.origin.fetch_observed(source, Method::GET, None).await?;
             without_range = true;
         }
 
@@ -457,7 +528,7 @@ impl Playback {
                 // A source can cap an open-ended Range response. Fetch the complete manifest.
                 let (span, metadata) = partial_metadata(&origin)?;
                 if span != (0..metadata.size) {
-                    origin = self.origin.fetch(source, Method::GET, None).await?;
+                    origin = self.origin.fetch_observed(source, Method::GET, None).await?;
                 }
             }
             return self.playlist(entry, source, origin, false).await;
@@ -534,7 +605,7 @@ impl Playback {
         }
     }
 
-    async fn key(&self, origin: Response<Incoming>, head: bool) -> Result<Response<Body>> {
+    async fn key(&self, origin: Response<OriginBody>, head: bool) -> Result<Response<Body>> {
         let status = origin.status();
         let headers = origin.headers().clone();
         let body = if status.is_success() {
@@ -566,7 +637,7 @@ impl Playback {
         &self,
         entry: PlaylistEntry<'_>,
         source: &str,
-        origin: Response<Incoming>,
+        origin: Response<OriginBody>,
         head: bool,
     ) -> Result<Response<Body>> {
         if !origin.status().is_success() {
@@ -580,7 +651,7 @@ impl Playback {
         self.playlist_response(entry, &canonical, head)
     }
 
-    pub(crate) async fn canonical_playlist(&self, origin: Response<Incoming>) -> Result<String> {
+    pub(crate) async fn canonical_playlist(&self, origin: Response<OriginBody>) -> Result<String> {
         identity(origin.headers())?;
         if origin.status() == StatusCode::PARTIAL_CONTENT {
             let (span, metadata) = partial_metadata(&origin)?;
@@ -668,19 +739,56 @@ impl Playback {
         lock.lock_owned().await
     }
 
-    fn claim_gap(&self, key: GapKey) -> GapClaim {
+    fn claim_gap(
+        &self,
+        key: &GapKey,
+        expired: Option<&watch::Receiver<Option<GapOutcome>>>,
+    ) -> GapClaim {
         let mut gaps = self.gaps.lock().unwrap();
         gaps.retain(|_, flight| flight.strong_count() > 0);
-        if let Some(flight) = gaps.get(&key).and_then(Weak::upgrade)
+        if let Some(flight) = gaps.get(key).and_then(Weak::upgrade)
             && flight.completion.borrow().is_none()
         {
-            return GapClaim::Waiting(flight.completion.subscribe());
+            let current = flight.completion.subscribe();
+            if !expired.is_some_and(|expired| expired.same_channel(&current)) {
+                return GapClaim::Waiting(current);
+            }
+            // Only replace the flight this waiter actually timed out on.
+            // Its owner may still finish streaming to its own client.
+            flight.supersede();
+            flight.finish(GapOutcome::Retry);
         }
         let flight = Arc::new(GapFlight {
             completion: watch::channel(None).0,
+            superseded: watch::channel(false).0,
+            lease: cache::QuotaLease::new(),
         });
-        gaps.insert(key, Arc::downgrade(&flight));
+        gaps.insert(key.clone(), Arc::downgrade(&flight));
         GapClaim::Leader(GapLeader(flight))
+    }
+
+    async fn resolve_gap(&self, key: &GapKey) -> Result<GapResolution> {
+        let mut completion = match self.claim_gap(key, None) {
+            GapClaim::Leader(flight) => return Ok(GapResolution::Leader(flight)),
+            GapClaim::Waiting(completion) => completion,
+        };
+        for round in 0..2 {
+            if let Ok(result) = timeout(GAP_WAIT_LIMIT, async {
+                completion.wait_for(Option::is_some).await.map(|outcome| *outcome)
+            })
+            .await
+            {
+                return Ok(GapResolution::Finished(
+                    result?.context("missing gap outcome")?,
+                ));
+            }
+            match self.claim_gap(key, Some(&completion)) {
+                GapClaim::Leader(flight) => return Ok(GapResolution::Leader(flight)),
+                GapClaim::Waiting(next) if round == 0 => completion = next,
+                GapClaim::Waiting(_) => return Ok(GapResolution::Finished(GapOutcome::Retry)),
+            }
+        }
+        Ok(GapResolution::Finished(GapOutcome::Retry))
     }
 
     /// Only one whole-file write per cache key and representation at a time.
@@ -690,30 +798,40 @@ impl Playback {
         let mut flights = self.whole_flights.lock().unwrap();
         flights.retain(|_, flight| flight.strong_count() > 0);
         if let Some(flight) = flights.get(key).and_then(Weak::upgrade)
-            && !*flight.completion.borrow()
+            && *flight.state.borrow() != WholeState::Done
             && flight.metadata == *metadata
         {
             return None;
         }
         let flight = Arc::new(WholeFlight {
             metadata: metadata.clone(),
-            completion: watch::channel(false).0,
+            state: watch::channel(WholeState::Writing(0)).0,
         });
         flights.insert(key.to_owned(), Arc::downgrade(&flight));
         Some(WholeLeader(flight))
     }
 
-    pub(crate) async fn wait_whole(&self, key: &str) {
+    pub async fn wait_whole(&self, key: &str) -> bool {
         let receiver = {
             let mut flights = self.whole_flights.lock().unwrap();
             flights.retain(|_, flight| flight.strong_count() > 0);
             flights
                 .get(key)
                 .and_then(Weak::upgrade)
-                .map(|flight| flight.completion.subscribe())
+                .map(|flight| flight.state.subscribe())
         };
-        if let Some(mut receiver) = receiver {
-            let _ = receiver.wait_for(|done| *done).await;
+        let Some(mut receiver) = receiver else {
+            return true;
+        };
+        loop {
+            if *receiver.borrow_and_update() == WholeState::Done {
+                return true;
+            }
+            match timeout(self.whole_stall_limit, receiver.changed()).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) => return true,
+                Err(_) => return false,
+            }
         }
     }
 
@@ -723,13 +841,18 @@ impl Playback {
         key: &str,
         span: Range<u64>,
         metadata: &Metadata,
+        gap_policy: GapPolicy,
     ) -> Result<Prepared> {
         let plan = loop {
             let plan = self.cache.plan(key, span.clone(), metadata);
-            if plan.iter().all(|piece| match piece {
-                Piece::Cached(entry, span) => self.cache.open_entry(entry, span).is_ok(),
-                Piece::Missing(_) => true,
-            }) {
+            let entries: Vec<_> = plan
+                .iter()
+                .filter_map(|piece| match piece {
+                    Piece::Cached(entry, span) => Some((entry.clone(), span.clone())),
+                    Piece::Missing(_) => None,
+                })
+                .collect();
+            if self.entries_readable(entries).await {
                 break plan;
             }
         };
@@ -753,6 +876,7 @@ impl Playback {
         );
         let mut pending = VecDeque::from(plan);
         let mut parts = Vec::with_capacity(pending.len());
+        let mut retries = 0_u8;
         // Acquire gaps in increasing byte order, even when a gap has split after waiting.
         while let Some(piece) = pending.pop_front() {
             match piece {
@@ -762,15 +886,15 @@ impl Playback {
                     if !self.cache.is_current(version) {
                         return Ok(Prepared::Retry);
                     }
-                    let claim = self.claim_gap(GapKey {
-                        version: version.id(),
-                        span: span.clone(),
-                    });
-                    let flight = match claim {
-                        GapClaim::Leader(flight) => flight,
-                        GapClaim::Waiting(mut completion) => {
-                            let result = *completion.wait_for(Option::is_some).await?;
-                            match result.context("missing gap outcome")? {
+                    if matches!(gap_policy, GapPolicy::DeferAfterLeading) && !parts.is_empty() {
+                        parts.push(Part::Gap { span, version: version.clone() });
+                        continue;
+                    }
+                    let gap = GapKey { version: version.id(), span: span.clone() };
+                    let flight = match self.resolve_gap(&gap).await? {
+                        GapResolution::Leader(flight) => flight,
+                        GapResolution::Finished(outcome) => {
+                            match outcome {
                                 GapOutcome::OriginHttpError(status) => {
                                     note_origin_http_error(status);
                                     return Ok(Prepared::Failure(plain(
@@ -784,12 +908,27 @@ impl Playback {
                                         "shared origin request failed",
                                     )));
                                 }
-                                GapOutcome::Retry => return Ok(Prepared::Retry),
+                                GapOutcome::Retry => {
+                                    retries += 1;
+                                    if retries >= MAX_GAP_RETRIES {
+                                        return Ok(Prepared::Retry);
+                                    }
+                                    let plan = self.cache.plan(key, span, metadata);
+                                    for piece in plan.into_iter().rev() {
+                                        pending.push_front(piece);
+                                    }
+                                    continue;
+                                }
                                 GapOutcome::Capped => return Ok(Prepared::CappedGap),
-                                GapOutcome::Ready => {}
+                                GapOutcome::Ready => {
+                                    retries = 0;
+                                    let plan = self.cache.plan(key, span, metadata);
+                                    for piece in plan.into_iter().rev() {
+                                        pending.push_front(piece);
+                                    }
+                                    continue;
+                                }
                             }
-                            pending.push_front(Piece::Missing(span));
-                            continue;
                         }
                     };
                     let current = self.cache.plan(key, span.clone(), metadata);
@@ -820,7 +959,7 @@ impl Playback {
                     })?;
                     if actual != *metadata {
                         tracing::info!("origin representation changed");
-                        self.cache.invalidate(version);
+                        self.invalidate_version(version.clone(), &flight).await;
                         return Ok(Prepared::Retry);
                     }
                     if actual_span.start == span.start && actual_span.end < span.end {
@@ -846,10 +985,14 @@ impl Playback {
         {
             return Ok(Prepared::Retry);
         }
-        if parts.iter().any(|part| match part {
-            Part::Local { span, entry } => self.cache.open_entry(entry, span).is_err(),
-            _ => false,
-        }) {
+        let entries: Vec<_> = parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::Local { span, entry } => Some((entry.clone(), span.clone())),
+                _ => None,
+            })
+            .collect();
+        if !self.entries_readable(entries).await {
             return Ok(Prepared::Retry);
         }
         Ok(Prepared::Parts(parts))
@@ -860,10 +1003,10 @@ impl Playback {
         source: &str,
         span: &Range<u64>,
         flight: &GapLeader,
-    ) -> Result<Response<Incoming>> {
+    ) -> Result<Response<OriginBody>> {
         let result = self
             .origin
-            .fetch(source, Method::GET, Some(&range::upstream(span)))
+            .fetch_observed(source, Method::GET, Some(&range::upstream(span)))
             .await;
         match result.as_ref().map(Response::status) {
             Ok(StatusCode::RANGE_NOT_SATISFIABLE | StatusCode::PARTIAL_CONTENT) => {}
@@ -896,9 +1039,8 @@ impl Playback {
             for part in parts {
                 let result = match part {
                     Part::Local { span, entry } => {
-                        match playback.cache.open_entry(&entry, &span) {
+                        match playback.open_local_entry(entry, span.clone()).await {
                             Ok((file, offset)) => {
-                                entry.touch(&file);
                                 send_local(&sender, file, offset, span.end - span.start).await
                             }
                             Err(_) => {
@@ -907,6 +1049,10 @@ impl Playback {
                             }
                         }
                     }
+                    Part::Gap { span, version } => {
+                        let (source, metadata) = local_context.as_ref().expect("gap playback context");
+                        playback.stream_gap(&sender, source, metadata, version, span).await
+                    }
                     Part::RemoteRange {
                         body,
                         span,
@@ -914,10 +1060,26 @@ impl Playback {
                         flight,
                     } => {
                         let length = span.end - span.start;
-                        let writer = version.and_then(|version| playback.cache.writer(version, span));
-                        let result = send_remote(&sender, body, Some(length), writer.map(BodyWriter::Interval)).await;
+                        let writer = version.and_then(|version| {
+                            playback.cache.writer_with_lease(
+                                version,
+                                span,
+                                flight.as_ref().map(GapLeader::quota_lease),
+                            )
+                        });
+                        let result = send_remote(
+                            &sender,
+                            body,
+                            Some(length),
+                            writer.map(BodyWriter::Interval),
+                            flight.as_ref(),
+                            None,
+                        )
+                        .await;
                         if let Some(flight) = flight {
-                            flight.finish(if result.is_ok() {
+                            flight.finish(if sender.is_closed() {
+                                GapOutcome::Retry
+                            } else if result.is_ok() {
                                 GapOutcome::Ready
                             } else {
                                 GapOutcome::Failed
@@ -926,12 +1088,20 @@ impl Playback {
                         result
                     }
                     Part::RemoteWhole { body, length, writer, flight } => {
-                        let result = send_remote(&sender, body, length, writer.map(|writer| BodyWriter::Whole(*writer))).await;
+                        let result = send_remote(
+                            &sender,
+                            body,
+                            length,
+                            writer.map(|writer| BodyWriter::Whole(*writer)),
+                            None,
+                            flight.as_ref(),
+                        )
+                        .await;
                         drop(flight);
                         result
                     }
                     Part::Passthrough { body, length } => {
-                        send_remote(&sender, body, length, None).await
+                        send_remote(&sender, body, length, None, None, None).await
                     }
                 };
                 if let Err(error) = result {
@@ -955,6 +1125,169 @@ impl Playback {
         }))
         .boxed_unsync()
     }
+    async fn open_local_entry(
+        &self,
+        entry: Arc<Entry>,
+        span: Range<u64>,
+    ) -> Result<(std::fs::File, u64)> {
+        let cache = self.cache.clone();
+        tokio::task::spawn_blocking(move || {
+            let (file, offset) = cache.open_entry(&entry, &span)?;
+            entry.touch(&file);
+            Ok((file, offset))
+        })
+        .await?
+    }
+
+    async fn entries_readable(&self, entries: Vec<(Arc<Entry>, Range<u64>)>) -> bool {
+        if entries.is_empty() {
+            return true;
+        }
+        let cache = self.cache.clone();
+        tokio::task::spawn_blocking(move || {
+            entries
+                .into_iter()
+                .all(|(entry, span)| cache.open_entry(&entry, &span).is_ok())
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    async fn invalidate_version(&self, version: Arc<CacheVersion>, flight: &GapLeader) {
+        if flight.is_superseded() {
+            return;
+        }
+        let cache = self.cache.clone();
+        let superseded = flight.subscribe_superseded();
+        let _ = tokio::task::spawn_blocking(move || {
+            if !*superseded.borrow() {
+                cache.invalidate(&version);
+            }
+        })
+        .await;
+    }
+
+    async fn stream_gap(
+        &self,
+        sender: &Sender,
+        source: &str,
+        metadata: &Metadata,
+        version: Arc<CacheVersion>,
+        span: Range<u64>,
+    ) -> Result<()> {
+        let key = cache::key(source);
+        let mut retries = 0_u8;
+        let mut pending = VecDeque::from([Piece::Missing(span)]);
+        while let Some(piece) = pending.pop_front() {
+            if sender.is_closed() {
+                return Ok(());
+            }
+            let span = match piece {
+                Piece::Cached(entry, span) => {
+                    if let Ok((file, offset)) = self.open_local_entry(entry, span.clone()).await {
+                        retries = 0;
+                        send_local(sender, file, offset, span.end - span.start).await?;
+                        continue;
+                    }
+                    span
+                }
+                Piece::Missing(span) => span,
+            };
+            ensure!(self.cache.is_current(&version), "cache representation changed during playback");
+            let gap = GapKey { version: version.id(), span: span.clone() };
+            let resolution = tokio::select! {
+                biased;
+                _ = sender.closed() => return Ok(()),
+                result = self.resolve_gap(&gap) => result?,
+            };
+            let flight = match resolution {
+                GapResolution::Leader(flight) => flight,
+                GapResolution::Finished(GapOutcome::Ready) => {
+                    retries = 0;
+                    let plan = self.cache.plan(&key, span, metadata);
+                    for piece in plan.into_iter().rev() {
+                        pending.push_front(piece);
+                    }
+                    continue;
+                }
+                GapResolution::Finished(GapOutcome::Retry) => {
+                    retries += 1;
+                    ensure!(retries < MAX_GAP_RETRIES, "gap retry limit exceeded");
+                    let plan = self.cache.plan(&key, span, metadata);
+                    for piece in plan.into_iter().rev() {
+                        pending.push_front(piece);
+                    }
+                    continue;
+                }
+                GapResolution::Finished(GapOutcome::OriginHttpError(status)) => {
+                    note_origin_http_error(status);
+                    anyhow::bail!("shared origin request failed with {status}");
+                }
+                GapResolution::Finished(GapOutcome::Failed | GapOutcome::Capped) => {
+                    anyhow::bail!("shared origin request failed");
+                }
+            };
+            let plan = self.cache.plan(&key, span.clone(), metadata);
+            if plan.iter().any(|piece| matches!(piece, Piece::Cached(..))) {
+                flight.finish(GapOutcome::Ready);
+                for piece in plan.into_iter().rev() {
+                    pending.push_front(piece);
+                }
+                continue;
+            }
+            let result = self.send_gap(sender, source, metadata, &version, span, &flight).await;
+            flight.finish(if sender.is_closed() {
+                GapOutcome::Retry
+            } else if result.is_ok() {
+                GapOutcome::Ready
+            } else {
+                GapOutcome::Failed
+            });
+            result?;
+        }
+        Ok(())
+    }
+
+    async fn send_gap(
+        &self,
+        sender: &Sender,
+        source: &str,
+        metadata: &Metadata,
+        version: &Arc<CacheVersion>,
+        span: Range<u64>,
+        flight: &GapLeader,
+    ) -> Result<()> {
+        let response = tokio::select! {
+            biased;
+            _ = sender.closed() => return Ok(()),
+            result = self.gap_response(source, &span, flight) => result?,
+        };
+        let status = response.status();
+        note_origin_http_error(status);
+        if status == StatusCode::RANGE_NOT_SATISFIABLE {
+            self.invalidate_version(version.clone(), flight).await;
+            flight.finish(GapOutcome::Retry);
+        }
+        ensure!(status == StatusCode::PARTIAL_CONTENT, "origin did not return the missing stream range");
+        let (actual_span, actual) = partial_metadata(&response)?;
+        if actual != *metadata {
+            self.invalidate_version(version.clone(), flight).await;
+            flight.finish(GapOutcome::Retry);
+            anyhow::bail!("origin representation changed during playback");
+        }
+        if actual_span.start == span.start && actual_span.end < span.end {
+            flight.finish(GapOutcome::Capped);
+        }
+        ensure!(actual_span == span, "unexpected origin byte range");
+        ensure!(self.cache.is_current(version), "cache representation changed during playback");
+        let length = span.end - span.start;
+        let writer = self
+            .cache
+            .writer_with_lease(version.clone(), span, Some(flight.quota_lease()))
+            .map(BodyWriter::Interval);
+        send_remote(sender, response.into_body(), Some(length), writer, Some(flight), None).await
+    }
+
     async fn recover_stream_range(
         &self,
         sender: &Sender,
@@ -966,10 +1299,12 @@ impl Playback {
             metadata.etag.is_some(),
             "cannot recover stream without a strong ETag"
         );
-        let response = self
-            .origin
-            .fetch(source, Method::GET, Some(&range::upstream(&span)))
-            .await?;
+        let upstream = range::upstream(&span);
+        let response = tokio::select! {
+            biased;
+            _ = sender.closed() => return Ok(()),
+            result = self.origin.fetch_observed(source, Method::GET, Some(&upstream)) => result?,
+        };
         note_origin_http_error(response.status());
         ensure!(
             response.status() == StatusCode::PARTIAL_CONTENT,
@@ -991,6 +1326,8 @@ impl Playback {
             response.into_body(),
             Some(length),
             writer.map(BodyWriter::Interval),
+            None,
+            None,
         )
         .await
     }
@@ -1020,18 +1357,36 @@ async fn send_local(
 
 async fn send_remote(
     sender: &Sender,
-    mut body: Incoming,
+    mut body: OriginBody,
     length: Option<u64>,
     mut writer: Option<BodyWriter>,
+    flight: Option<&GapLeader>,
+    whole_flight: Option<&WholeLeader>,
 ) -> Result<()> {
     let mut received = 0_u64;
     let mut last = None;
+    let mut superseded = flight.map(GapLeader::subscribe_superseded);
+    let mut frame_wait: Option<(Instant, tokio::time::Instant)> = None;
     let disconnected = loop {
-        let started = Instant::now();
+        if writer.is_some() && flight.is_some_and(GapLeader::is_superseded) {
+            writer = None;
+        }
+        let (started, deadline) = *frame_wait.get_or_insert_with(|| {
+            (Instant::now(), tokio::time::Instant::now() + TIMEOUT)
+        });
         let frame = tokio::select! {
             _ = sender.closed() => break true,
-            frame = timeout(TIMEOUT, body.frame()) => frame,
+            _ = async {
+                if let Some(superseded) = superseded.as_mut() {
+                    let _ = superseded.wait_for(|value| *value).await;
+                }
+            }, if writer.is_some() && superseded.is_some() => {
+                writer = None;
+                continue;
+            }
+            frame = timeout_at(deadline, body.frame()) => frame,
         };
+        frame_wait = None;
         events::record(|event| event.add_origin_body_elapsed(started.elapsed()));
         let Some(frame) = frame? else { break false };
         let Ok(data) = frame?.into_data() else {
@@ -1039,6 +1394,9 @@ async fn send_remote(
         };
         if data.is_empty() {
             continue;
+        }
+        if let Some(whole) = whole_flight {
+            whole.note_progress();
         }
         events::record(|event| event.bytes(true, data.len()));
         received = received
@@ -1048,6 +1406,9 @@ async fn send_remote(
             length.is_none_or(|length| received <= length),
             "origin exceeded declared length"
         );
+        if flight.is_some_and(GapLeader::is_superseded) {
+            writer = None;
+        }
         match &mut writer {
             Some(BodyWriter::Interval(writer)) => writer.write(&data).await,
             Some(BodyWriter::Whole(whole)) => {
@@ -1065,6 +1426,9 @@ async fn send_remote(
             break true;
         }
     };
+    if flight.is_some_and(GapLeader::is_superseded) {
+        writer = None;
+    }
     if disconnected {
         // Reading the declared byte count does not prove the origin response ended:
         // a 206 without Content-Length is delimited by chunked framing or by closing
@@ -1100,7 +1464,7 @@ const END_OF_RESPONSE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Waits a bounded time for the origin body to end on its own. Further data, a
 /// timeout, or a transport and framing error leaves the response unconfirmed.
-async fn origin_ended(body: &mut Incoming) -> bool {
+async fn origin_ended(body: &mut OriginBody) -> bool {
     loop {
         let Ok(frame) = timeout(END_OF_RESPONSE, body.frame()).await else {
             return false;
@@ -1118,7 +1482,7 @@ async fn origin_ended(body: &mut Incoming) -> bool {
     }
 }
 
-fn partial_metadata(response: &Response<Incoming>) -> Result<(Range<u64>, Metadata)> {
+fn partial_metadata(response: &Response<OriginBody>) -> Result<(Range<u64>, Metadata)> {
     let headers = response.headers();
     identity(headers)?;
     let (span, size) = headers
@@ -1133,7 +1497,7 @@ fn partial_metadata(response: &Response<Incoming>) -> Result<(Range<u64>, Metada
     Ok((span, origin_metadata(response, size)?))
 }
 
-fn origin_metadata(response: &Response<Incoming>, size: u64) -> Result<Metadata> {
+fn origin_metadata(response: &Response<OriginBody>, size: u64) -> Result<Metadata> {
     let headers = response.headers();
     let target = response
         .extensions()
@@ -1171,7 +1535,7 @@ fn invalid_hls_key_length(status: StatusCode, stage: &'static str) -> anyhow::Er
     anyhow::anyhow!("invalid AES-128 key length")
 }
 
-async fn collect_limited(origin: Response<Incoming>, limit: usize) -> Result<Bytes> {
+async fn collect_limited(origin: Response<OriginBody>, limit: usize) -> Result<Bytes> {
     let status = origin.status().as_u16();
     let body = origin.into_body().map_frame(|frame| {
         if let Some(data) = frame.data_ref() {

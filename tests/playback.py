@@ -541,8 +541,11 @@ clip.ts
         self.origin.range_caps[target] = 80
         self.origin.requests.clear()
 
-        # Explicit ranges must not silently accept a short gap or retry a full GET.
-        self.assertEqual(self.get("0-199", path=source)[0], 502)
+        # Explicit ranges with a cached prefix return 206 immediately and abort
+        # when the deferred capped gap is encountered, without accepting a short gap.
+        with self.assertRaises(http.client.IncompleteRead) as error:
+            self.get("0-199", path=source)
+        self.assertEqual(error.exception.partial, self.origin.data[:40])
         self.assertEqual(
             [span for method, path, span in self.origin.requests if method == "GET" and path == target],
             ["bytes=40-199"],
@@ -620,6 +623,9 @@ clip.ts
         # Without explicit redirect asset rules, distinct redirect targets with
         # identical strong ETag, size, and Content-Type must never stitch.
         self.origin.redirects[source] = target_b
+        with self.assertRaises(http.client.IncompleteRead) as error:
+            self.get("0-199", path=source)
+        self.assertEqual(error.exception.partial, self.origin.data[:100])
         self.assertEqual(self.get("0-199", path=source)[2], other)
         published = self.cache / "127.0.0.1" / "dispatch" / "isolated.mp4"
         self.assertEqual(published.read_bytes(), other)
@@ -663,6 +669,9 @@ clip.ts
         self.origin.redirects[source_path] = "/cdn/a.mp4?rkey=1"
         self.assertEqual(self.get("0-99", path=source_path)[2], self.origin.data[:100])
         self.origin.redirects[source_path] = "/cdn/b.mp4?rkey=2"
+        with self.assertRaises(http.client.IncompleteRead) as error:
+            self.get("0-199", path=source_path)
+        self.assertEqual(error.exception.partial, self.origin.data[:100])
         self.assertEqual(self.get("0-199", path=source_path)[2], other)
         self.assertEqual((self.cache / "127.0.0.1" / "dispatch" / "different-path.mp4").read_bytes(), other)
 
@@ -672,6 +681,9 @@ clip.ts
         self.origin.redirects[source_query] = "/cdn/v.mp4?v=0&rkey=1"
         self.assertEqual(self.get("0-99", path=source_query)[2], self.origin.data[:100])
         self.origin.redirects[source_query] = "/cdn/v.mp4?v=1&rkey=2"
+        with self.assertRaises(http.client.IncompleteRead) as error:
+            self.get("0-199", path=source_query)
+        self.assertEqual(error.exception.partial, self.origin.data[:100])
         self.assertEqual(self.get("0-199", path=source_query)[2], other)
         self.assertEqual((self.cache / "127.0.0.1" / "dispatch" / "different-query.mp4").read_bytes(), other)
 
@@ -682,6 +694,9 @@ clip.ts
         self.origin.redirects[source_raw_q] = "/cdn/v.mp4?v=a%2Fb&rkey=1"
         self.assertEqual(self.get("0-99", path=source_raw_q)[2], self.origin.data[:100])
         self.origin.redirects[source_raw_q] = "/cdn/v.mp4?v=a/b&rkey=2"
+        with self.assertRaises(http.client.IncompleteRead) as error:
+            self.get("0-199", path=source_raw_q)
+        self.assertEqual(error.exception.partial, self.origin.data[:100])
         self.assertEqual(self.get("0-199", path=source_raw_q)[2], other)
         self.assertEqual((self.cache / "127.0.0.1" / "dispatch" / "raw-query.mp4").read_bytes(), other)
 
@@ -716,6 +731,9 @@ clip.ts
         self.origin.redirects[source_port] = "/cdn/port.mp4?rkey=1"
         self.assertEqual(self.get("0-99", path=source_port)[2], self.origin.data[:100])
         self.origin.redirects[source_port] = f"http://127.0.0.1:{other_origin.server_port}/cdn/port.mp4?rkey=2"
+        with self.assertRaises(http.client.IncompleteRead) as error:
+            self.get("0-199", path=source_port)
+        self.assertEqual(error.exception.partial, self.origin.data[:100])
         self.assertEqual(self.get("0-199", path=source_port)[2], other)
         self.assertEqual((self.cache / "127.0.0.1" / "dispatch" / "different-port.mp4").read_bytes(), other)
 
@@ -734,6 +752,9 @@ clip.ts
         self.start(redirect_asset_rules=updated_rules)
         self.origin.resources["/cdn/rule.mp4?rkey=2"] = ("video/mp4", other)
         self.origin.redirects[source_rule_change] = "/cdn/rule.mp4?rkey=2"
+        with self.assertRaises(http.client.IncompleteRead) as error:
+            self.get("0-199", path=source_rule_change)
+        self.assertEqual(error.exception.partial, self.origin.data[:100])
         self.assertEqual(self.get("0-199", path=source_rule_change)[2], other)
         self.assertEqual((self.cache / "127.0.0.1" / "dispatch" / "rule-change.mp4").read_bytes(), other)
 
@@ -1706,7 +1727,7 @@ unsized.ts
                     else:
                         with self.assertRaises(http.client.IncompleteRead) as error:
                             inflight.result()
-                        self.assertEqual(error.exception.partial, self.origin.data[:20])
+                        self.assertIn(error.exception.partial, (self.origin.data[:10], self.origin.data[:20]))
 
     def test_fill_only_gaps_then_replace_representation(self):
         self.start()
@@ -1720,6 +1741,9 @@ unsized.ts
                                (SIGNED_PATH, "bytes=60-69", 10)])
         self.origin.etag = '"two"'
         self.origin.data = bytes(reversed(range(150)))
+        with self.assertRaises(http.client.IncompleteRead) as error:
+            self.get("40-199")
+        self.assertEqual(error.exception.partial, bytes(range(200))[40:70])
         self.assertEqual(self.get("40-199")[2], self.origin.data[40:])
         self.assertEqual(self.get("-10")[2], self.origin.data[-10:])
         self.assertEqual(len(self.origin.requests), 5)
@@ -1730,6 +1754,9 @@ unsized.ts
         self.origin.etag = '"two"'
         self.origin.data = bytes(reversed(range(200)))
         self.origin.fail_range = "bytes=40-69"
+        with self.assertRaises(http.client.IncompleteRead) as error:
+            self.get("40-69")
+        self.assertEqual(error.exception.partial, bytes(range(200))[40:60])
         self.assertEqual(self.get("40-69")[0], 503)
         self.assertEqual(self.get("40-59")[2], self.origin.data[40:60])
         self.assertEqual([item[2] for item in self.origin.requests],
@@ -1810,7 +1837,9 @@ unsized.ts
                 self.origin.release_range.set()
             with self.assertRaises(http.client.IncompleteRead):
                 first.result(timeout=3)
-            self.assertEqual(second.result(timeout=3)[0], 502)
+            with self.assertRaises(http.client.IncompleteRead) as error:
+                second.result(timeout=3)
+            self.assertEqual(error.exception.partial, self.origin.data[30:40])
         self.assertEqual([line[2] for line in self.origin.requests].count("bytes=40-59"), 1)
         self.origin.truncate = False
         self.assertEqual(self.get("30-89")[2], self.origin.data[30:90])

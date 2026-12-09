@@ -13,6 +13,7 @@ import cn.gavinliu.rsproxycache.IProxyCacheEvents;
 import cn.gavinliu.rsproxycache.IProxyCacheLogs;
 import cn.gavinliu.rsproxycache.ProxyCacheClient;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -160,6 +161,11 @@ public class ProxyCacheReconnectTest {
             return true;
         }
 
+        @Override public boolean bindService(Intent intent, int flags, Executor executor,
+                ServiceConnection callback) {
+            return bindService(intent, callback, flags);
+        }
+
         @Override public void unbindService(ServiceConnection callback) {}
 
         void connect(Endpoint endpoint, boolean replace) {
@@ -209,6 +215,7 @@ public class ProxyCacheReconnectTest {
         @Override public String cancelDownload(String source) { return null; }
         @Override public String setMetricsIntervalMs(int intervalMs) { return null; }
         @Override public String cacheStatus(String source) { return null; }
+        @Override public String clearAllCache() { return null; }
         @Override public void acknowledgeEvent(IProxyCacheEvents listener, long deliveryId) {}
         @Override public synchronized String setLogListener(String minimumLevel, IProxyCacheLogs listener)
                 throws DeadObjectException {

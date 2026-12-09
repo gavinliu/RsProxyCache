@@ -304,7 +304,7 @@ impl Playback {
             if response.status().is_success() {
                 (hls::playlist_type(response.headers()), None)
             } else {
-                let response = self.origin.fetch(source, Method::GET, None).await?;
+                let response = self.origin.fetch_observed(source, Method::GET, None).await?;
                 if response.status().is_success() && hls::playlist_type(response.headers()) {
                     let playlist = self.canonical_playlist(response).await?;
                     (true, Some(playlist))
@@ -317,7 +317,9 @@ impl Playback {
             let complete = self.transfer(source, None, None, task).await?;
             if !complete {
                 // A concurrent request may still be writing the whole file.
-                self.wait_whole(&key(source)).await;
+                if !self.wait_whole(&key(source)).await {
+                    anyhow::bail!("timed out waiting for concurrent whole-file write");
+                }
                 // All ranges may already be present after a previous failed publication.
                 let _ = self.cache.retry_media_publication(source).await;
             }
@@ -471,7 +473,9 @@ impl Playback {
             // A whole-file request may follow an in-flight cache write instead
             // of staging its own copy. Wait for that write to settle; if the
             // writer failed or its player disconnected, take over the write.
-            self.wait_whole(&key(source)).await;
+            if !self.wait_whole(&key(source)).await {
+                anyhow::bail!("timed out waiting for concurrent whole-file write");
+            }
             if self.cache.contains(source, None) {
                 return Ok(true);
             }
@@ -540,7 +544,7 @@ impl Playback {
     }
 
     async fn download_manifest(&self, source: &str) -> Result<String> {
-        let origin = self.origin.fetch(source, Method::GET, None).await?;
+        let origin = self.origin.fetch_observed(source, Method::GET, None).await?;
         if !origin.status().is_success() {
             return Err(anyhow::Error::new(OriginFailure("origin_response"))
                 .context(format!("playlist origin returned {}", origin.status())));

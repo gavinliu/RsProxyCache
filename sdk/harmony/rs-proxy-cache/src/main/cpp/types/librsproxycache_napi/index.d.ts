@@ -4,6 +4,7 @@ export const downloadStart: (source: string, bandwidth: number) => string | null
 export const downloadProgress: (source: string) => string | null;
 export const downloadCancel: (source: string) => string | null;
 export const close: () => void;
+export const clearAllCache: (directory: string, scope?: string) => string | null;
 export const enableAcceptanceLog: () => void;
 export const openEventReader: () => void;
 export const pollEventReader: () => string | null;
