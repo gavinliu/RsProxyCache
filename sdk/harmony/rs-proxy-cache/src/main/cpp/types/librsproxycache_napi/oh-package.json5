@@ -1,6 +1,6 @@
 {
   "name": "librsproxycache_napi.so",
   "types": "./index.d.ts",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "NAPI bridge for the RsProxyCache Rust core"
 }

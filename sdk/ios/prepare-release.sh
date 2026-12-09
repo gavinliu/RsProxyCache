@@ -14,7 +14,7 @@ esac
 printf '%s\n' "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || usage
 
 version=$1
-url_base=${2:-"https://github.com/gavinliu/RsProxyCache/releases/download/$version"}
+url_base=${2:-"https://github.com/gavinliu/RsProxyCache/releases/download/v$version"}
 url_base=${url_base%/}
 zip_name="RsProxyCache-$version.zip"
 download_url="$url_base/$zip_name"
