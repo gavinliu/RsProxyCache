@@ -24,6 +24,9 @@ android {
         minSdk = 24
         consumerProguardFiles 'consumer-rules.pro'
     }
+    testOptions {
+        unitTests.returnDefaultValues = true
+    }
     publishing {
         singleVariant('release') {
             withSourcesJar()
@@ -87,4 +90,8 @@ components.configureEach { component ->
             from(component)
         }
     }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
 }

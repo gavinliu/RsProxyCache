@@ -831,4 +831,28 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 404 "), "{resp}");
         let _ = handle.join();
     }
+
+    #[test]
+    fn immediate_foreground_check_rebinds_under_30s_zombie_and_retries_after_invalid_source() {
+        let _serialized = lock_proxy();
+        let _guard = ProxyGuard;
+        let directory = tempfile::tempdir().unwrap();
+        let source = "https://example.com/movie.mp4";
+        start(directory.path().to_owned(), 4096, "example.com", "", "").unwrap();
+
+        let zombie_listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let zombie_port = zombie_listener.local_addr().unwrap().port();
+        drop(zombie_listener);
+
+        install_zombie_listener(zombie_port, None);
+        mark_listener_check_needed();
+
+        assert!(playback_url(Ok("https://disallowed.example/movie.mp4")).is_none());
+
+        let url = playback_url(Ok(source)).unwrap();
+        let new_port: u16 = endpoint_of(&url).split(':').nth(1).unwrap().parse().unwrap();
+        assert_ne!(new_port, zombie_port);
+        let resp = http_head_root(endpoint_of(&url)).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 404 "), "{resp}");
+    }
 }

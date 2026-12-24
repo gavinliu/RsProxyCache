@@ -224,6 +224,8 @@ public final class ProxyCacheClient implements AutoCloseable {
             Application app = registeredApp;
             registeredApp = null;
             wasInBackground = false;
+            foregroundGeneration = 0;
+            verifiedGeneration = 0;
             app.unregisterActivityLifecycleCallbacks(this);
             app.unregisterComponentCallbacks(this);
         }
@@ -570,7 +572,8 @@ public final class ProxyCacheClient implements AutoCloseable {
     }
 
     private static void requireWorkerThread() {
-        if (Looper.myLooper() == Looper.getMainLooper())
+        Looper main = Looper.getMainLooper();
+        if (main != null && Looper.myLooper() == main)
             throw new IllegalStateException("Call the cache service on a worker thread");
     }
 
@@ -625,7 +628,7 @@ public final class ProxyCacheClient implements AutoCloseable {
         FOREGROUND_MONITOR.unregister(this);
         if (!hasEvents) {
             if (shouldUnbind) context.unbindService(connection);
-        } else if (Looper.myLooper() == Looper.getMainLooper()) {
+        } else if (Looper.getMainLooper() != null && Looper.myLooper() == Looper.getMainLooper()) {
             EVENT_WORKER.execute(() -> finishClose(shouldUnbind));
         } else {
             finishClose(shouldUnbind);
