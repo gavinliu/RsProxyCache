@@ -174,6 +174,52 @@ public final class ProxyCacheClientForegroundTest {
         assertTrue(service.calls.get(1).verifyListener);
     }
 
+    @Test public void lateCompletionFromClosedClientDoesNotSuppressNewClientsForegroundCheck()
+            throws Exception {
+        TestApplication app = new TestApplication();
+        FakeProxyService firstService = new FakeProxyService();
+        ProxyCacheClient firstClient = track(new ProxyCacheClient(app));
+        ServiceConnection firstConn = app.awaitConnection();
+        firstConn.onServiceConnected(new ComponentName("cn.gavinliu.test", "ProxyCacheService"), firstService);
+
+        // Advance firstClient to generation 2 and block an in-flight verification call.
+        app.dispatchBackground();
+        app.dispatchForeground();
+        app.dispatchBackground();
+        firstService.injectUnder30sZombie();
+        app.dispatchForeground();
+
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        firstService.blockNextCall(entered, release);
+        FutureTask<String> staleCall = new FutureTask<>(
+                () -> firstClient.playbackUrl("https://example.com/a.mp4"));
+        new Thread(staleCall, "test-stale-client-worker").start();
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+
+        // Close the only client while its old-epoch call is still in-flight, then start a new client.
+        firstClient.close();
+        clients.remove(firstClient);
+
+        FakeProxyService secondService = new FakeProxyService();
+        ProxyCacheClient secondClient = track(new ProxyCacheClient(app));
+        ServiceConnection secondConn = app.awaitConnection();
+        secondConn.onServiceConnected(new ComponentName("cn.gavinliu.test", "ProxyCacheService"), secondService);
+
+        app.dispatchBackground();
+        secondService.injectUnder30sZombie();
+        app.dispatchForeground();
+
+        // Release the late completion from the closed client before the new client resolves.
+        release.countDown();
+        assertEquals("http://127.0.0.1:10002/rpc/v1/sig/a", staleCall.get(5, TimeUnit.SECONDS));
+
+        String recovered = secondClient.playbackUrl("https://example.com/a.mp4");
+        assertEquals("http://127.0.0.1:10002/rpc/v1/sig/a", recovered);
+        assertEquals(1, secondService.calls.size());
+        assertTrue(secondService.calls.get(0).verifyListener);
+    }
+
     private static final class TestApplication extends Application {
         private final List<ActivityLifecycleCallbacks> lifecycleCallbacks = new ArrayList<>();
         private final List<ComponentCallbacks2> trimCallbacks = new ArrayList<>();

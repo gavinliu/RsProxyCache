@@ -200,11 +200,24 @@ public final class ProxyCacheClient implements AutoCloseable {
 
     private static final ForegroundMonitor FOREGROUND_MONITOR = new ForegroundMonitor();
 
+    private static final class ForegroundState {
+        final long epoch;
+        final long generation;
+        final boolean verifyListener;
+
+        ForegroundState(long epoch, long generation, boolean verifyListener) {
+            this.epoch = epoch;
+            this.generation = generation;
+            this.verifyListener = verifyListener;
+        }
+    }
+
     private static final class ForegroundMonitor
             implements Application.ActivityLifecycleCallbacks, ComponentCallbacks2 {
         private final Set<ProxyCacheClient> clients = new HashSet<>();
         private Application registeredApp;
         private boolean wasInBackground;
+        private long registrationEpoch;
         private long foregroundGeneration;
         private long verifiedGeneration;
 
@@ -224,23 +237,23 @@ public final class ProxyCacheClient implements AutoCloseable {
             Application app = registeredApp;
             registeredApp = null;
             wasInBackground = false;
-            foregroundGeneration = 0;
-            verifiedGeneration = 0;
+            registrationEpoch++;
             app.unregisterActivityLifecycleCallbacks(this);
             app.unregisterComponentCallbacks(this);
         }
 
-        synchronized long currentGeneration() {
-            return foregroundGeneration;
+        synchronized ForegroundState beginPlaybackVerification() {
+            return new ForegroundState(
+                    registrationEpoch,
+                    foregroundGeneration,
+                    foregroundGeneration > verifiedGeneration);
         }
 
-        synchronized boolean needsCheck(long generation) {
-            return generation > verifiedGeneration;
-        }
-
-        synchronized void markVerified(long generation) {
-            if (generation > verifiedGeneration) {
-                verifiedGeneration = generation;
+        synchronized void markVerified(ForegroundState state) {
+            if (state.verifyListener
+                    && state.epoch == registrationEpoch
+                    && state.generation > verifiedGeneration) {
+                verifiedGeneration = state.generation;
             }
         }
 
@@ -299,12 +312,9 @@ public final class ProxyCacheClient implements AutoCloseable {
     /** Worker thread only. Waits for initial binding or reconnection, then signs the source. */
     public String playbackUrl(String source) {
         return call(service -> {
-            long generation = FOREGROUND_MONITOR.currentGeneration();
-            boolean verifyListener = FOREGROUND_MONITOR.needsCheck(generation);
-            String url = service.playbackUrl(source, verifyListener);
-            if (verifyListener) {
-                FOREGROUND_MONITOR.markVerified(generation);
-            }
+            ForegroundState state = FOREGROUND_MONITOR.beginPlaybackVerification();
+            String url = service.playbackUrl(source, state.verifyListener);
+            FOREGROUND_MONITOR.markVerified(state);
             return url;
         });
     }
