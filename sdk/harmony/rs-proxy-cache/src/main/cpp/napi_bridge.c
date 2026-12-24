@@ -12,6 +12,8 @@ extern char *rpc_download_progress(const char *);
 extern char *rpc_cache_status(const char *);
 extern char *rpc_download_cancel(const char *);
 extern void rpc_close(void);
+extern void rpc_suspend_listener(void);
+extern void rpc_mark_listener_check_needed(void);
 extern char *rpc_clear_all_cache(const char *, const char *);
 extern void rpc_free_string(char *);
 extern void rpc_ohos_enable_acceptance_log(void);
@@ -173,11 +175,23 @@ static napi_value download_cancel(napi_env env, napi_callback_info info) {
     return string_call(env, info, rpc_download_cancel);
 }
 
-static napi_value close_proxy(napi_env env, napi_callback_info info) {
-    rpc_close();
+static napi_value void_call(napi_env env, void (*fn)(void)) {
+    fn();
     napi_value undefined = NULL;
     napi_get_undefined(env, &undefined);
     return undefined;
+}
+
+static napi_value close_proxy(napi_env env, napi_callback_info info) {
+    return void_call(env, rpc_close);
+}
+
+static napi_value suspend_listener(napi_env env, napi_callback_info info) {
+    return void_call(env, rpc_suspend_listener);
+}
+
+static napi_value mark_listener_check_needed(napi_env env, napi_callback_info info) {
+    return void_call(env, rpc_mark_listener_check_needed);
 }
 
 static napi_value clear_all_cache(napi_env env, napi_callback_info info) {
@@ -360,6 +374,8 @@ static napi_value init(napi_env env, napi_value exports) {
         {"downloadProgress", NULL, download_progress, NULL, NULL, NULL, napi_default, NULL},
         {"downloadCancel", NULL, download_cancel, NULL, NULL, NULL, napi_default, NULL},
         {"close", NULL, close_proxy, NULL, NULL, NULL, napi_default, NULL},
+        {"suspendListener", NULL, suspend_listener, NULL, NULL, NULL, napi_default, NULL},
+        {"markListenerCheckNeeded", NULL, mark_listener_check_needed, NULL, NULL, NULL, napi_default, NULL},
         {"clearAllCache", NULL, clear_all_cache, NULL, NULL, NULL, napi_default, NULL},
         {"enableAcceptanceLog", NULL, enable_acceptance_log, NULL, NULL, NULL, napi_default, NULL},
     };

@@ -378,6 +378,10 @@ public final class ProxyCacheService extends Service {
             });
         }
 
+        @Override public void markListenerCheckNeeded() {
+            WORKER.execute(NativeProxy::markListenerCheckNeeded);
+        }
+
         private String onWorker(Callable<String> work) {
             try {
                 return WORKER.submit(work).get();

@@ -41,6 +41,8 @@ type Sender = mpsc::Sender<io::Result<Frame<Bytes>>>;
 /// keeps this proxy recognisable when a host runs other services or cache
 /// libraries on the same loopback address.
 pub(crate) const PREFIX: &str = "/rpc/v1/";
+pub(crate) const PROBE_PATH: &str = "/__rpc_probe";
+pub(crate) const PROBE_HEADER: &str = "x-rpc-probe";
 
 /// Marks an internal offline-download request. Such requests must always write
 /// to the cache and never contend for the player-oriented request lock, so a
@@ -65,7 +67,8 @@ pub struct Playback {
     /// Absolute proxy origin prefixed to rewritten HLS URIs. Needed on OHOS,
     /// whose player resolves relative URIs against a base path containing an
     /// embedded `://` into malformed URLs; other platforms keep relative URIs.
-    pub(crate) proxy_base: Option<String>,
+    pub(crate) proxy_base: Mutex<Option<String>>,
+    pub(crate) probe_token: Option<Arc<str>>,
     request_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     gaps: Mutex<HashMap<GapKey, Weak<GapFlight>>>,
     whole_flights: Mutex<HashMap<String, Weak<WholeFlight>>>,
@@ -235,7 +238,8 @@ impl Playback {
             hls_entries: Mutex::default(),
             events: Hub::default(),
             signing_key: None,
-            proxy_base: None,
+            proxy_base: Mutex::new(None),
+            probe_token: None,
             request_locks: Mutex::default(),
             gaps: Mutex::default(),
             whole_flights: Mutex::default(),
@@ -347,6 +351,21 @@ impl Playback {
         self: &Arc<Self>,
         request: Request<impl Sized>,
     ) -> Result<Response<Body>> {
+        if let Some(token) = &self.probe_token
+            && request.method() == Method::HEAD
+            && request.uri().path() == PROBE_PATH
+            && request
+                .headers()
+                .get(PROBE_HEADER)
+                .and_then(|value| value.to_str().ok())
+                == Some(token.as_ref())
+        {
+            return Ok(Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .header(PROBE_HEADER, token.as_ref())
+                .body(empty())
+                .unwrap());
+        }
         let Some(source) = self.routed_source(request.uri()) else {
             return Ok(plain(StatusCode::NOT_FOUND, "unknown playback path"));
         };
@@ -695,6 +714,8 @@ impl Playback {
             }),
             PlaylistEntry::Child(entry) => entry.map(str::to_owned),
         };
+        // HarmonyOS needs an absolute proxy base for rewritten playback URLs.
+        let base = self.proxy_base.lock().unwrap().clone().unwrap_or_default();
         let rewrite = |entry: Option<&str>| {
             hls::rewrite(canonical, |resource, source| {
                 self.validate_playlist_source(source)?;
@@ -703,8 +724,6 @@ impl Playback {
                     Some(id) => format!("hls/{kind}/entry-id/{id}/{source}"),
                     None => format!("hls/{kind}/{source}"),
                 };
-                // HarmonyOS needs an absolute proxy base for rewritten playback URLs.
-                let base = self.proxy_base.as_deref().unwrap_or("");
                 Ok(match &self.signing_key {
                     Some(key) => format!("{base}{PREFIX}{}", crate::mobile::sign(key, &path)),
                     None => format!("{base}{PREFIX}{path}"),

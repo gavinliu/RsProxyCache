@@ -1,5 +1,8 @@
 import Foundation
 @_implementationOnly import RsProxyCacheCore
+#if canImport(UIKit)
+import UIKit
+#endif
 
 public let RsProxyCacheErrorDomain = "cn.gavinliu.rsproxycache"
 
@@ -24,6 +27,9 @@ public let RsProxyCacheErrorDomain = "cn.gavinliu.rsproxycache"
 
     private let events = ListenerSlot()
     private let logs = ListenerSlot()
+#if canImport(UIKit)
+    private let lifecycle = LifecycleCoordinator()
+#endif
 
     private override init() { super.init() }
 
@@ -60,6 +66,9 @@ public let RsProxyCacheErrorDomain = "cn.gavinliu.rsproxycache"
             }
         }
         if let message = takeString(result) { throw proxyError(message) }
+#if canImport(UIKit)
+        lifecycle.activate()
+#endif
     }
 
     @objc(playbackUrlForSource:)
@@ -128,6 +137,9 @@ public let RsProxyCacheErrorDomain = "cn.gavinliu.rsproxycache"
     }
 
     public func close() {
+#if canImport(UIKit)
+        lifecycle.deactivateAndDrain()
+#endif
         rpc_close()
     }
 }
@@ -285,3 +297,170 @@ private final class ListenerSlot {
         for completion in pending { completion() }
     }
 }
+
+#if canImport(UIKit)
+private final class LifecycleCoordinator {
+    private struct BackgroundTaskSlot {
+        var id: UIBackgroundTaskIdentifier = .invalid
+        var generation: UInt64 = 0
+    }
+
+    private let lock = NSLock()
+    private let lifecycleQueue = DispatchQueue(label: "cn.gavinliu.rsproxycache.lifecycle")
+    private var active = false
+    private var observersInstalled = false
+    private var generation: UInt64 = 0
+    private var backgroundTask = BackgroundTaskSlot()
+
+    func activate() {
+        let needsInstall: Bool
+        let actGen: UInt64
+        lock.lock()
+        active = true
+        generation &+= 1
+        actGen = generation
+        needsInstall = !observersInstalled
+        if needsInstall {
+            observersInstalled = true
+        }
+        lock.unlock()
+
+        runOnMain { [weak self] in
+            guard let self = self else { return }
+            if needsInstall {
+                self.installObservers()
+            }
+            guard self.isCurrentGeneration(actGen) else { return }
+            if UIApplication.shared.applicationState == .background {
+                self.handleDidEnterBackground()
+            }
+        }
+    }
+
+    func deactivateAndDrain() {
+        lock.lock()
+        active = false
+        generation &+= 1
+        lock.unlock()
+
+        runOnMain { [weak self] in
+            self?.endBackgroundTaskOnMain()
+        }
+        lifecycleQueue.sync {}
+    }
+
+    private func runOnMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
+    private func installObservers() {
+        let center = NotificationCenter.default
+        center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleDidEnterBackground()
+        }
+        center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.resumeIfNeeded()
+        }
+    }
+
+    private func handleDidEnterBackground() {
+        lock.lock()
+        guard active else {
+            lock.unlock()
+            return
+        }
+        generation &+= 1
+        let bgGen = generation
+        lock.unlock()
+
+        rpc_mark_listener_check_needed()
+
+        endBackgroundTaskOnMain()
+        let task = UIApplication.shared.beginBackgroundTask(withName: "RsProxyCacheListenerKeepAlive") { [weak self] in
+            guard let self = self else { return }
+            self.lifecycleQueue.sync {
+                if self.isCurrentGeneration(bgGen) {
+                    rpc_suspend_listener()
+                }
+            }
+            if Thread.isMainThread {
+                self.endBackgroundTaskOnMain(matching: bgGen)
+            } else {
+                DispatchQueue.main.sync {
+                    self.endBackgroundTaskOnMain(matching: bgGen)
+                }
+            }
+        }
+
+        if task == .invalid {
+            lifecycleQueue.async { [weak self] in
+                guard let self = self, self.isCurrentGeneration(bgGen) else { return }
+                rpc_suspend_listener()
+            }
+            return
+        }
+
+        lock.lock()
+        let stale = backgroundTask.id != .invalid || generation != bgGen || !active
+        if !stale {
+            backgroundTask = BackgroundTaskSlot(id: task, generation: bgGen)
+        }
+        lock.unlock()
+
+        if stale {
+            UIApplication.shared.endBackgroundTask(task)
+        }
+    }
+
+    private func resumeIfNeeded() {
+        lock.lock()
+        guard active else {
+            lock.unlock()
+            return
+        }
+        generation &+= 1
+        let fgGen = generation
+        lock.unlock()
+
+        endBackgroundTaskOnMain()
+        lifecycleQueue.async { [weak self] in
+            guard let self = self, self.isCurrentGeneration(fgGen) else { return }
+            _ = takeString(rpc_resume_listener())
+        }
+    }
+
+    private func isCurrentGeneration(_ expected: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return active && generation == expected
+    }
+
+    private func endBackgroundTaskOnMain(matching expectedGeneration: UInt64? = nil) {
+        lock.lock()
+        let task: UIBackgroundTaskIdentifier
+        if let expectedGeneration = expectedGeneration, backgroundTask.generation != expectedGeneration {
+            task = .invalid
+        } else {
+            task = backgroundTask.id
+            backgroundTask = BackgroundTaskSlot()
+        }
+        lock.unlock()
+
+        if task != .invalid {
+            UIApplication.shared.endBackgroundTask(task)
+        }
+    }
+}
+#endif

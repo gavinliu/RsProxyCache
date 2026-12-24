@@ -1,3 +1,5 @@
+import { ApplicationStateChangeCallback, common } from '@kit.AbilityKit';
+import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import rpc from 'librsproxycache_napi.so';
 
 export type EventListener = (eventJson: string) => void;
@@ -8,6 +10,10 @@ export type LogClearedListener = () => void;
 
 /** Process-wide proxy. Perform startup and shutdown off the UI thread. */
 export class ProxyCache {
+  private static appContext: common.ApplicationContext | null = null;
+  private static lifecycleCallback: ApplicationStateChangeCallback | null = null;
+  private static suspendDelayId: number | null = null;
+
   private constructor() {}
 
   /**
@@ -62,7 +68,78 @@ export class ProxyCache {
     return rpc.cacheStatus(source);
   }
 
+  /**
+   * Registers process-wide foreground/background lifecycle observers on the
+   * application context so the local listener suspends cleanly when background
+   * time expires and re-verifies on foreground return. Must be called on the
+   * UI/Ability thread; pair with detachLifecycle() on the same thread because
+   * ArkTS Worker/TaskPool threads do not share heap state with the UI thread.
+   */
+  static attachLifecycle(context: common.Context): void {
+    const appContext = context.getApplicationContext();
+    if (ProxyCache.lifecycleCallback !== null && ProxyCache.appContext === appContext) {
+      return;
+    }
+    ProxyCache.detachLifecycle();
+    const callback: ApplicationStateChangeCallback = {
+      onApplicationForeground(): void {
+        ProxyCache.onForeground();
+      },
+      onApplicationBackground(): void {
+        ProxyCache.onBackground();
+      }
+    };
+    appContext.on('applicationStateChange', callback);
+    ProxyCache.appContext = appContext;
+    ProxyCache.lifecycleCallback = callback;
+  }
+
+  /** Unregisters lifecycle observers from the current ArkTS thread. */
+  static detachLifecycle(): void {
+    if (ProxyCache.appContext !== null && ProxyCache.lifecycleCallback !== null) {
+      try {
+        ProxyCache.appContext.off('applicationStateChange', ProxyCache.lifecycleCallback);
+      } catch (_err) {
+      }
+    }
+    ProxyCache.appContext = null;
+    ProxyCache.lifecycleCallback = null;
+    ProxyCache.endSuspendDelay();
+  }
+
+  private static onBackground(): void {
+    if (ProxyCache.suspendDelayId === null) {
+      try {
+        const info = backgroundTaskManager.requestSuspendDelay('RsProxyCache', () => {
+          rpc.suspendListener();
+          ProxyCache.endSuspendDelay();
+        });
+        ProxyCache.suspendDelayId = info.requestId;
+      } catch (_err) {
+        rpc.suspendListener();
+      }
+    }
+  }
+
+  private static onForeground(): void {
+    ProxyCache.endSuspendDelay();
+    rpc.markListenerCheckNeeded();
+  }
+
+  private static endSuspendDelay(): void {
+    const id = ProxyCache.suspendDelayId;
+    if (id === null) {
+      return;
+    }
+    ProxyCache.suspendDelayId = null;
+    try {
+      backgroundTaskManager.cancelSuspendDelay(id);
+    } catch (_err) {
+    }
+  }
+
   static close(): void {
+    ProxyCache.detachLifecycle();
     rpc.close();
   }
 
