@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name             = 'RsProxyCache'
-  s.version          = '0.1.1'
+  s.version          = '0.1.2'
   s.summary          = 'Rust HTTP media playback proxy and byte-range disk cache SDK.'
   s.description      = <<-DESC
     Embedded HTTP proxy and persistent byte-range cache for MP4 and HLS VOD playback,
