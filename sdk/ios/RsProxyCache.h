@@ -60,6 +60,15 @@ void rpc_clear_log_callback(rpc_log_cleared_callback _Nullable on_cleared,
 /* Select 500 or 1000 ms for new requests. NULL means success.
  * The default is 1000 ms. Free errors with rpc_free_string. */
 char * _Nullable rpc_set_metrics_interval_ms(uint32_t interval_ms);
+/* Suspend the loopback TCP listener without closing the cache or runtime
+ * (e.g. before iOS app suspension). Safe to call when stopped or already suspended. */
+void rpc_suspend_listener(void);
+/* Ensure the loopback TCP listener is accepting connections, probing and
+ * rebinding if suspended or unhealthy. NULL means success or proxy not started.
+ * Free errors with rpc_free_string. */
+char * _Nullable rpc_resume_listener(void);
+/* Mark the listener to be health-checked on the next playback URL request. */
+void rpc_mark_listener_check_needed(void);
 void rpc_close(void);
 /* Clear one stopped cache scope. NULL scope means unscoped. Free errors with rpc_free_string. */
 char * _Nullable rpc_clear_all_cache(const char * _Nonnull directory,

@@ -52,7 +52,7 @@ public final class ProxyCacheService extends Service {
         private long nextLogDeliveryId;
         private long pendingLogDeliveryId;
 
-        @Override public String playbackUrl(String source) {
+        @Override public String playbackUrl(String source, boolean verifyListener) {
             final byte[] encoded;
             try {
                 encoded = NativeProxy.utf8(source);
@@ -60,7 +60,12 @@ public final class ProxyCacheService extends Service {
                 NativeProxy.nativePlaybackUrl(null);
                 throw invalid;
             }
-            return run(true, () -> requireSource(NativeProxy.nativePlaybackUrl(encoded)));
+            return run(true, () -> {
+                if (verifyListener) {
+                    NativeProxy.markListenerCheckNeeded();
+                }
+                return requireSource(NativeProxy.nativePlaybackUrl(encoded));
+            });
         }
 
         @Override public String startDownload(String source, long bandwidth) {

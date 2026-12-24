@@ -1,6 +1,6 @@
 # RsProxyCache SDK
 
-[移动端 SDK 的日志接入与分发决策](../docs/adr/0012-mobile-sdk-distribution-and-logging.md)
+[移动端 SDK 的日志接入与分发决策](../docs/adr/0012-mobile-sdk-distribution-and-logging.md) · [移动端监听器生命周期与探活重建](../docs/adr/0013-mobile-listener-lifecycle.md)
 
 移动端 SDK 共用 Rust 的按需播放缓存，支持单文件 MP4 和 HLS 点播。Android 的播放器绑定同一个 App 私有 Service。iOS 和 HarmonyOS 在宿主进程内运行代理。请使用 App 私有缓存目录，并将所有重定向目标纳入源站白名单。`originHosts` 支持精确主机名、`*.example.com` 子域通配（不含裸域），或单独一个 `*` 放行全部主机。内嵌代理按实例校验播放地址的签名。具体语义见[主 README](../README.md#启动)。
 
@@ -117,6 +117,21 @@ iOS 和 HarmonyOS 的配置跨 `close` 保留，Android 的配置属于缓存进
 Android 的注册与注销应在工作线程调用，日志在客户端 Binder 线程交付，
 Service 重连时会尝试恢复订阅。恢复失败的原因可通过 `getLogSubscriptionError()` 查询。
 
+## 前后台生命周期与监听探活
+
+[设计决策与探活协议](../docs/adr/0013-mobile-listener-lifecycle.md)
+
+Rust 核心将回环监听器的生命周期与代理实例（缓存索引、磁盘锁、签名密钥与运行时）解耦：当监听已挂起、被标记需检查，或距离上次绑定/成功探活已满 30 秒时，取址 `playbackUrl` 会先通过随机 nonce（`X-Rpc-Probe`）发起 `HEAD /__rpc_probe` 挑战-响应探活（250 ms 超时）并校验实例 HMAC 签名；健康则继续复用原端口，失效或已挂起则自动热重建监听并分配新端口，无须重启代理实例。
+
+| 平台 | 生命周期接入 | 退后台行为 | 回前台与取址行为 |
+|---|---|---|---|
+| iOS CocoaPods | `RsProxyCacheClient.shared` 自动监听 `UIApplication` | 申请后台任务宽限，到期前挂起本地监听 | 结束宽限并探活/重建；`playbackUrl(for:)` 按需兜底 |
+| iOS C 接口 | 宿主按需在后台线程调用 C 函数 | 到期前调用 `rpc_suspend_listener()` | 调用 `rpc_resume_listener()` 或 `rpc_mark_listener_check_needed()` |
+| Android | `ProxyCacheClient` 自动注册进程级 `ForegroundMonitor`（`ComponentCallbacks2` + `ActivityLifecycleCallbacks`） | 不挂起 `:rsproxycache` 监听（保障后台下载与跨进程共享） | 标记前台代际，由下次 `playbackUrl()` 在同一 Service 工作任务内先标记后取址；30 秒闲置后自动探活 |
+| HarmonyOS | 在 UI/Ability 线程配对调用 `ProxyCache.attachLifecycle(context)` / `detachLifecycle()` | 申请 `requestSuspendDelay`，到期或申请失败时挂起本地监听 | 取消宽限并标记探活；`playbackUrl()` 按需重建端口 |
+
+监听器热重建后端口会发生变化，此前签发的旧代理播放地址随之失效。宿主在退后台恢复或重新起播时，应始终使用源地址重新调用 `playbackUrl` 获取最新代理播放地址。
+
 ## Android
 
 在 Android Studio 打开 [sdk/android](android)。Gradle 根工程包含两个模块。
@@ -172,7 +187,7 @@ SDK 通过显式 Intent 和 `BIND_AUTO_CREATE` 绑定 App 私有的 `:rsproxycac
 Media3 播放 HLS 需要加入与播放器版本一致的 `media3-exoplayer-hls`。如果源地址没有 `.m3u8` 后缀，使用 `MediaItem.Builder().setUri(address).setMimeType(MimeTypes.APPLICATION_M3U8)` 传给播放器。HLS 的子列表、分片和密钥如果来自其他域名，也需在启动时配置其源站白名单。
 
 在协程以外使用时，可在工作线程直接调用 `client.playbackUrl(sourceUrl)`。服务启动或签发地址失败时该方法抛出异常，HTTP 播放错误由播放器报告。
-Android 10（API 29）及以上版本在 SDK 后台线程处理 Service 绑定回调，重新连接通知仍在主线程交付。
+Android 10（API 29）及以上版本在 SDK 后台线程处理 Service 绑定回调，重新连接通知仍在主线程交付。`ProxyCacheClient` 会自动监听宿主 `Application` 回到前台的生命周期并在下一次 `playbackUrl` 时同步触发 `:rsproxycache` 监听探活（详见 [前后台生命周期与监听探活](#前后台生命周期与监听探活)）。
 
 ### Media3 验收
 
@@ -240,6 +255,8 @@ let playbackAddress = client.playbackUrl(for: sourceUrl)
 
 事件和日志监听均可指定回调队列。每个监听器最多有一条消息交给该队列执行，其余由 Rust 的有界队列管理。注销完成后可重新注册。指定队列上已开始执行的业务回调可以继续执行。仅使用 C 接口的工程可单独链接 `sdk/ios/RsProxyCacheCore.xcframework`，并在 Xcode 选择 **Do Not Embed**。
 
+`RsProxyCacheClient` 会自动管理 `UIApplication` 前后台生命周期并在后台宽限到期前挂起本地监听；仅使用 C 接口的工程可按需调用 `rpc_suspend_listener()`、`rpc_resume_listener()` 与 `rpc_mark_listener_check_needed()`（详见 [前后台生命周期与监听探活](#前后台生命周期与监听探活)）。
+
 ### 从旧版 C XCFramework 迁移
 
 对于此前未采用 CocoaPods、直接消费 `sh sdk/ios/build.sh` 产物的旧工程，本次属于破坏性迁移：
@@ -273,7 +290,10 @@ sh sdk/harmony/build.sh
 ```typescript
 import { ProxyCache } from 'rs-proxy-cache';
 
-// 在后台线程（TaskPool 或 Worker）初始化。
+// 在 Ability / AbilityStage 主线程注册前后台生命周期监听（只需一次）。
+ProxyCache.attachLifecycle(this.context);
+
+// 在后台线程（TaskPool 或 Worker）初始化并取址。
 ProxyCache.start(getContext(this).cacheDir + '/video', 64 * 1024 * 1024, ['media.example.com']);
 const address = ProxyCache.playbackUrl(sourceUrl);
 
@@ -281,6 +301,8 @@ const address = ProxyCache.playbackUrl(sourceUrl);
 ```
 
 AVPlayer 可直接播放 HLS；源地址没有 `.m3u8` 后缀时由代理按源站内容类型识别。子列表、分片和密钥来自其他域名时，同样需要在启动时配置源站白名单。宿主关闭最后一个播放器后，可以在后台线程调用 `ProxyCache.close()`。启动或地址生成错误以异常抛出，由宿主管理；播放中的请求错误通过播放器报告。
+
+由于 ArkTS 后台 Worker/TaskPool 与 UI 线程堆隔离，`ProxyCache.attachLifecycle(this.context)` 与 `ProxyCache.detachLifecycle()` 须在 UI/Ability 主线程（如 `onCreate` 与 `onDestroy`）配对调用，后台线程调用 `ProxyCache.close()` 不会自动反注册主线程的生命周期监听；具体机制见 [前后台生命周期与监听探活](#前后台生命周期与监听探活)。
 
 ## 固定回源请求头
 

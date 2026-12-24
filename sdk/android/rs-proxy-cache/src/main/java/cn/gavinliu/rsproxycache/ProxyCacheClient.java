@@ -1,10 +1,15 @@
 package cn.gavinliu.rsproxycache;
 
+import android.app.Activity;
+import android.app.Application;
+import android.content.ComponentCallbacks2;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.content.res.Configuration;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.DeadObjectException;
 import android.os.Handler;
 import android.os.IBinder;
@@ -12,7 +17,9 @@ import android.os.Looper;
 import android.os.RemoteException;
 import android.os.SystemClock;
 import android.util.Log;
+import java.util.HashSet;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -191,6 +198,91 @@ public final class ProxyCacheClient implements AutoCloseable {
         }
     };
 
+    private static final ForegroundMonitor FOREGROUND_MONITOR = new ForegroundMonitor();
+
+    private static final class ForegroundState {
+        final long epoch;
+        final long generation;
+        final boolean verifyListener;
+
+        ForegroundState(long epoch, long generation, boolean verifyListener) {
+            this.epoch = epoch;
+            this.generation = generation;
+            this.verifyListener = verifyListener;
+        }
+    }
+
+    private static final class ForegroundMonitor
+            implements Application.ActivityLifecycleCallbacks, ComponentCallbacks2 {
+        private final Set<ProxyCacheClient> clients = new HashSet<>();
+        private Application registeredApp;
+        private boolean wasInBackground;
+        private long registrationEpoch;
+        private long foregroundGeneration;
+        private long verifiedGeneration;
+
+        synchronized void register(ProxyCacheClient client, Context appContext) {
+            if (!(appContext instanceof Application)) return;
+            boolean first = clients.isEmpty();
+            clients.add(client);
+            if (first) {
+                registeredApp = (Application) appContext;
+                registeredApp.registerActivityLifecycleCallbacks(this);
+                registeredApp.registerComponentCallbacks(this);
+            }
+        }
+
+        synchronized void unregister(ProxyCacheClient client) {
+            if (!clients.remove(client) || !clients.isEmpty() || registeredApp == null) return;
+            Application app = registeredApp;
+            registeredApp = null;
+            wasInBackground = false;
+            registrationEpoch++;
+            app.unregisterActivityLifecycleCallbacks(this);
+            app.unregisterComponentCallbacks(this);
+        }
+
+        synchronized ForegroundState beginPlaybackVerification() {
+            return new ForegroundState(
+                    registrationEpoch,
+                    foregroundGeneration,
+                    foregroundGeneration > verifiedGeneration);
+        }
+
+        synchronized void markVerified(ForegroundState state) {
+            if (state.verifyListener
+                    && state.epoch == registrationEpoch
+                    && state.generation > verifiedGeneration) {
+                verifiedGeneration = state.generation;
+            }
+        }
+
+        @Override public void onTrimMemory(int level) {
+            if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+                synchronized (this) {
+                    wasInBackground = true;
+                }
+            }
+        }
+
+        @Override public void onActivityStarted(Activity activity) {
+            synchronized (this) {
+                if (!wasInBackground) return;
+                wasInBackground = false;
+                foregroundGeneration++;
+            }
+        }
+
+        @Override public void onConfigurationChanged(Configuration newConfig) {}
+        @Override public void onLowMemory() {}
+        @Override public void onActivityCreated(Activity activity, Bundle savedInstanceState) {}
+        @Override public void onActivityResumed(Activity activity) {}
+        @Override public void onActivityPaused(Activity activity) {}
+        @Override public void onActivityStopped(Activity activity) {}
+        @Override public void onActivitySaveInstanceState(Activity activity, Bundle outState) {}
+        @Override public void onActivityDestroyed(Activity activity) {}
+    }
+
     public ProxyCacheClient(Context context) {
         this(context, null);
     }
@@ -198,6 +290,7 @@ public final class ProxyCacheClient implements AutoCloseable {
     public ProxyCacheClient(Context context, ReconnectListener listener) {
         this.context = context.getApplicationContext();
         this.listener = listener;
+        FOREGROUND_MONITOR.register(this, this.context);
         bind();
     }
 
@@ -218,7 +311,12 @@ public final class ProxyCacheClient implements AutoCloseable {
 
     /** Worker thread only. Waits for initial binding or reconnection, then signs the source. */
     public String playbackUrl(String source) {
-        return call(service -> service.playbackUrl(source));
+        return call(service -> {
+            ForegroundState state = FOREGROUND_MONITOR.beginPlaybackVerification();
+            String url = service.playbackUrl(source, state.verifyListener);
+            FOREGROUND_MONITOR.markVerified(state);
+            return url;
+        });
     }
 
     /** Worker thread only. Queries the published cache for a source URL. */
@@ -484,7 +582,8 @@ public final class ProxyCacheClient implements AutoCloseable {
     }
 
     private static void requireWorkerThread() {
-        if (Looper.myLooper() == Looper.getMainLooper())
+        Looper main = Looper.getMainLooper();
+        if (main != null && Looper.myLooper() == main)
             throw new IllegalStateException("Call the cache service on a worker thread");
     }
 
@@ -536,9 +635,10 @@ public final class ProxyCacheClient implements AutoCloseable {
                     || logBridge != null || requestedLogListener != null;
             notifyAll();
         }
+        FOREGROUND_MONITOR.unregister(this);
         if (!hasEvents) {
             if (shouldUnbind) context.unbindService(connection);
-        } else if (Looper.myLooper() == Looper.getMainLooper()) {
+        } else if (Looper.getMainLooper() != null && Looper.myLooper() == Looper.getMainLooper()) {
             EVENT_WORKER.execute(() -> finishClose(shouldUnbind));
         } else {
             finishClose(shouldUnbind);

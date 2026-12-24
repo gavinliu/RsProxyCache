@@ -10,6 +10,7 @@ extern char *rpc_cache_status(const char *);
 extern char *rpc_clear_all_cache(const char *, const char *);
 extern char *rpc_download_cancel(const char *);
 extern void rpc_close(void);
+extern void rpc_mark_listener_check_needed(void);
 extern void rpc_free_string(char *);
 
 extern char *rpc_set_metrics_interval_ms(uint32_t);
@@ -79,6 +80,11 @@ JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_nativePlayba
 
 JNIEXPORT void JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_close(JNIEnv *env, jclass type) {
     rpc_close();
+}
+
+JNIEXPORT void JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_markListenerCheckNeeded(
+        JNIEnv *env, jclass type) {
+    rpc_mark_listener_check_needed();
 }
 
 JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_nativeClearAllCache(

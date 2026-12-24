@@ -30,4 +30,6 @@ final class NativeProxy {
     static native void nativeCommitLogDelivery(long reader);
     static native void nativeCloseLogReader(long reader);
     static native void close();
+
+    static native void markListenerCheckNeeded();
 }

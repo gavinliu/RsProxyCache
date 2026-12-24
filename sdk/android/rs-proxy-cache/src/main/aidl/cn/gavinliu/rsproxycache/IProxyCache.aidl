@@ -4,7 +4,7 @@ import cn.gavinliu.rsproxycache.IProxyCacheEvents;
 import cn.gavinliu.rsproxycache.IProxyCacheLogs;
 
 interface IProxyCache {
-    String playbackUrl(String source);
+    String playbackUrl(String source, boolean verifyListener);
     String startDownload(String source, long bandwidth);
     @nullable String downloadProgress(String source);
     @nullable String cancelDownload(String source);

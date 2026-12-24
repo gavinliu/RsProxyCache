@@ -26,5 +26,5 @@ Pod::Spec.new do |s|
     'FRAMEWORK_SEARCH_PATHS[sdk=iphonesimulator*]' => "$(inherited) \"$(PODS_TARGET_SRCROOT)/#{core}/ios-arm64_x86_64-simulator\"",
     'OTHER_LDFLAGS' => '$(inherited) -framework "RsProxyCacheCore"'
   }
-  s.frameworks          = 'Security', 'CoreFoundation'
+  s.frameworks          = 'Security', 'CoreFoundation', 'UIKit'
 end
