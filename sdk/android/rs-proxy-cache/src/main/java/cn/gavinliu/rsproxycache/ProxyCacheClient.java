@@ -205,6 +205,8 @@ public final class ProxyCacheClient implements AutoCloseable {
         private final Set<ProxyCacheClient> clients = new HashSet<>();
         private Application registeredApp;
         private boolean wasInBackground;
+        private long foregroundGeneration;
+        private long verifiedGeneration;
 
         synchronized void register(ProxyCacheClient client, Context appContext) {
             if (!(appContext instanceof Application)) return;
@@ -226,6 +228,20 @@ public final class ProxyCacheClient implements AutoCloseable {
             app.unregisterComponentCallbacks(this);
         }
 
+        synchronized long currentGeneration() {
+            return foregroundGeneration;
+        }
+
+        synchronized boolean needsCheck(long generation) {
+            return generation > verifiedGeneration;
+        }
+
+        synchronized void markVerified(long generation) {
+            if (generation > verifiedGeneration) {
+                verifiedGeneration = generation;
+            }
+        }
+
         @Override public void onTrimMemory(int level) {
             if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
                 synchronized (this) {
@@ -235,27 +251,11 @@ public final class ProxyCacheClient implements AutoCloseable {
         }
 
         @Override public void onActivityStarted(Activity activity) {
-            final IProxyCache service;
             synchronized (this) {
                 if (!wasInBackground) return;
                 wasInBackground = false;
-                service = findConnectedRemote();
+                foregroundGeneration++;
             }
-            if (service != null) {
-                EVENT_WORKER.execute(() -> {
-                    try {
-                        service.markListenerCheckNeeded();
-                    } catch (RemoteException ignored) {}
-                });
-            }
-        }
-
-        private IProxyCache findConnectedRemote() {
-            for (ProxyCacheClient client : clients) {
-                IProxyCache service = client.currentRemote();
-                if (service != null) return service;
-            }
-            return null;
         }
 
         @Override public void onConfigurationChanged(Configuration newConfig) {}
@@ -266,10 +266,6 @@ public final class ProxyCacheClient implements AutoCloseable {
         @Override public void onActivityStopped(Activity activity) {}
         @Override public void onActivitySaveInstanceState(Activity activity, Bundle outState) {}
         @Override public void onActivityDestroyed(Activity activity) {}
-    }
-
-    private synchronized IProxyCache currentRemote() {
-        return closed ? null : remote;
     }
 
     public ProxyCacheClient(Context context) {
@@ -300,7 +296,15 @@ public final class ProxyCacheClient implements AutoCloseable {
 
     /** Worker thread only. Waits for initial binding or reconnection, then signs the source. */
     public String playbackUrl(String source) {
-        return call(service -> service.playbackUrl(source));
+        return call(service -> {
+            long generation = FOREGROUND_MONITOR.currentGeneration();
+            boolean verifyListener = FOREGROUND_MONITOR.needsCheck(generation);
+            String url = service.playbackUrl(source, verifyListener);
+            if (verifyListener) {
+                FOREGROUND_MONITOR.markVerified(generation);
+            }
+            return url;
+        });
     }
 
     /** Worker thread only. Queries the published cache for a source URL. */

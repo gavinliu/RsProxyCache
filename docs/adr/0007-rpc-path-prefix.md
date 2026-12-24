@@ -10,4 +10,4 @@
 
 本决策修订 ADR 0002 中的入口前缀，源地址拼接方式和其余约定不变。
 
-内嵌移动端实例额外保留内部回环探活端点 `HEAD /__rpc_probe`，仅在携带实例随机 `X-Rpc-Probe` 令牌时返回 `204`；独立服务模式不启用该令牌，所有非 `/rpc/v1/` 路径仍返回 `404`（详见 [ADR 0013](0013-mobile-listener-lifecycle.md)）。
+内嵌移动端实例额外保留内部回环探活端点 `HEAD /__rpc_probe`，仅在启用实例探活密钥且请求携带 `X-Rpc-Probe` nonce 时返回 `204` 及对应 HMAC 签名；独立服务模式不启用该密钥，所有非 `/rpc/v1/` 路径仍返回 `404`（详见 [ADR 0013](0013-mobile-listener-lifecycle.md)）。

@@ -40,21 +40,35 @@ struct Instance {
     _runtime: Runtime,
     listener: Option<Listener>,
     playback: Arc<Playback>,
-    probe_token: Arc<str>,
+    probe_key: Arc<hmac::Key>,
     last_verified_at: Instant,
 }
 
-fn random_probe_token() -> Result<Arc<str>> {
+fn random_probe_nonce() -> Result<String> {
     let mut bytes = [0u8; 16];
     ring::rand::SystemRandom::new()
         .fill(&mut bytes)
-        .map_err(|_| anyhow::anyhow!("could not generate probe token"))?;
-    let mut token = String::with_capacity(32);
+        .map_err(|_| anyhow::anyhow!("could not generate probe nonce"))?;
+    let mut nonce = String::with_capacity(32);
     for byte in bytes {
         use std::fmt::Write;
-        write!(token, "{byte:02x}").unwrap();
+        write!(nonce, "{byte:02x}").unwrap();
     }
-    Ok(Arc::from(token))
+    Ok(nonce)
+}
+
+fn verify_probe_signature(key: &hmac::Key, nonce: &str, signature: &str) -> bool {
+    if signature.len() != 64 || !signature.is_ascii() {
+        return false;
+    }
+    let mut tag = [0u8; 32];
+    for (index, byte) in tag.iter_mut().enumerate() {
+        let Ok(parsed) = u8::from_str_radix(&signature[index * 2..index * 2 + 2], 16) else {
+            return false;
+        };
+        *byte = parsed;
+    }
+    hmac::verify(key, nonce.as_bytes(), &tag).is_ok()
 }
 
 fn bind_listener(runtime: &Runtime, playback: &Arc<Playback>) -> Result<Listener> {
@@ -73,12 +87,15 @@ fn stop_listener(runtime: &Runtime, listener: Listener) {
     let _ = runtime.block_on(listener.server);
 }
 
-fn probe_listener(runtime: &Runtime, port: u16, token: &str) -> bool {
+fn probe_listener(runtime: &Runtime, port: u16, key: &hmac::Key) -> bool {
+    let Ok(nonce) = random_probe_nonce() else {
+        return false;
+    };
     runtime.block_on(async {
         timeout(PROBE_TIMEOUT, async {
             let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
             let request = format!(
-                "HEAD {} HTTP/1.1\r\nHost: 127.0.0.1\r\n{}: {token}\r\nConnection: close\r\n\r\n",
+                "HEAD {} HTTP/1.1\r\nHost: 127.0.0.1\r\n{}: {nonce}\r\nConnection: close\r\n\r\n",
                 crate::playback::PROBE_PATH,
                 crate::playback::PROBE_HEADER
             );
@@ -102,7 +119,7 @@ fn probe_listener(runtime: &Runtime, port: u16, token: &str) -> bool {
                 && text.lines().any(|line| {
                     line.split_once(':').is_some_and(|(name, value)| {
                         name.trim().eq_ignore_ascii_case(crate::playback::PROBE_HEADER)
-                            && value.trim() == token
+                            && verify_probe_signature(key, &nonce, value.trim())
                     })
                 });
             Ok::<bool, std::io::Error>(matched)
@@ -123,7 +140,7 @@ impl Instance {
                 if !check {
                     return Ok(listener.port);
                 }
-                if probe_listener(&self._runtime, listener.port, &self.probe_token) {
+                if probe_listener(&self._runtime, listener.port, &self.probe_key) {
                     self.last_verified_at = Instant::now();
                     return Ok(listener.port);
                 }
@@ -179,14 +196,17 @@ fn start(dir: PathBuf, capacity: u64, hosts: &str, headers: &str, scope: &str) -
         .on_thread_stop(mobile_log::leave_runtime_thread)
         .enable_all()
         .build()?;
-    let probe_token = random_probe_token()?;
+    let probe_key = Arc::new(
+        hmac::Key::generate(hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
+            .map_err(|_| anyhow::anyhow!("could not generate probe key"))?,
+    );
     let mut playback = Playback::new(Cache::open_recoverable(dir, capacity, scope)?, origin)
         .with_event_sender(events::MOBILE.clone());
     playback.signing_key = Some(
         hmac::Key::generate(hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
             .map_err(|_| anyhow::anyhow!("could not generate playback signing key"))?,
     );
-    playback.probe_token = Some(probe_token.clone());
+    playback.probe_key = Some(probe_key.clone());
     let playback = Arc::new(playback);
     let listener = bind_listener(&runtime, &playback)?;
     NEEDS_HEALTH_CHECK.store(false, Ordering::Release);
@@ -194,7 +214,7 @@ fn start(dir: PathBuf, capacity: u64, hosts: &str, headers: &str, scope: &str) -
         _runtime: runtime,
         listener: Some(listener),
         playback,
-        probe_token,
+        probe_key,
         last_verified_at: Instant::now(),
     });
     Ok(())
@@ -765,5 +785,50 @@ mod tests {
         assert_ne!(new_port, zombie_port);
         let resp = http_head_root(endpoint_of(&url)).unwrap();
         assert!(resp.starts_with("HTTP/1.1 404 "), "{resp}");
+    }
+
+    #[test]
+    fn probe_rejects_foreign_http_server_echoing_probe_header() {
+        use std::io::{Read, Write};
+
+        let _serialized = lock_proxy();
+        let _guard = ProxyGuard;
+        let directory = tempfile::tempdir().unwrap();
+        let source = "https://example.com/movie.mp4";
+        start(directory.path().to_owned(), 4096, "example.com", "", "").unwrap();
+
+        let foreign = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let foreign_port = foreign.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = foreign.accept() {
+                let mut buf = [0u8; 512];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
+                let echoed = req
+                    .lines()
+                    .find_map(|line| {
+                        line.split_once(':').and_then(|(name, value)| {
+                            name.trim()
+                                .eq_ignore_ascii_case(crate::playback::PROBE_HEADER)
+                                .then(|| value.trim().to_owned())
+                        })
+                    })
+                    .unwrap_or_default();
+                let response = format!(
+                    "HTTP/1.1 204 No Content\r\n{}: {echoed}\r\nConnection: close\r\n\r\n",
+                    crate::playback::PROBE_HEADER
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        install_zombie_listener(foreign_port, None);
+        mark_listener_check_needed();
+        let url = playback_url(Ok(source)).unwrap();
+        let new_port: u16 = endpoint_of(&url).split(':').nth(1).unwrap().parse().unwrap();
+        assert_ne!(new_port, foreign_port);
+        let resp = http_head_root(endpoint_of(&url)).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 404 "), "{resp}");
+        let _ = handle.join();
     }
 }

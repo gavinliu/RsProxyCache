@@ -16,6 +16,7 @@ use futures_util::stream;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::UnsyncBoxBody};
 use hyper::body::{Frame, Incoming};
+use ring::hmac;
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncSeekExt, SeekFrom},
@@ -44,6 +45,16 @@ pub(crate) const PREFIX: &str = "/rpc/v1/";
 pub(crate) const PROBE_PATH: &str = "/__rpc_probe";
 pub(crate) const PROBE_HEADER: &str = "x-rpc-probe";
 
+pub(crate) fn probe_signature(key: &hmac::Key, nonce: &str) -> String {
+    let tag = hmac::sign(key, nonce.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in tag.as_ref() {
+        use std::fmt::Write;
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    hex
+}
+
 /// Marks an internal offline-download request. Such requests must always write
 /// to the cache and never contend for the player-oriented request lock, so a
 /// concurrent playback stream cannot turn a download into a cache bypass.
@@ -68,7 +79,7 @@ pub struct Playback {
     /// whose player resolves relative URIs against a base path containing an
     /// embedded `://` into malformed URLs; other platforms keep relative URIs.
     pub(crate) proxy_base: Mutex<Option<String>>,
-    pub(crate) probe_token: Option<Arc<str>>,
+    pub(crate) probe_key: Option<Arc<hmac::Key>>,
     request_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     gaps: Mutex<HashMap<GapKey, Weak<GapFlight>>>,
     whole_flights: Mutex<HashMap<String, Weak<WholeFlight>>>,
@@ -239,7 +250,7 @@ impl Playback {
             events: Hub::default(),
             signing_key: None,
             proxy_base: Mutex::new(None),
-            probe_token: None,
+            probe_key: None,
             request_locks: Mutex::default(),
             gaps: Mutex::default(),
             whole_flights: Mutex::default(),
@@ -351,18 +362,18 @@ impl Playback {
         self: &Arc<Self>,
         request: Request<impl Sized>,
     ) -> Result<Response<Body>> {
-        if let Some(token) = &self.probe_token
+        if let Some(key) = &self.probe_key
             && request.method() == Method::HEAD
             && request.uri().path() == PROBE_PATH
-            && request
+            && let Some(nonce) = request
                 .headers()
                 .get(PROBE_HEADER)
                 .and_then(|value| value.to_str().ok())
-                == Some(token.as_ref())
+                .filter(|value| !value.is_empty())
         {
             return Ok(Response::builder()
                 .status(StatusCode::NO_CONTENT)
-                .header(PROBE_HEADER, token.as_ref())
+                .header(PROBE_HEADER, probe_signature(key, nonce))
                 .body(empty())
                 .unwrap());
         }

@@ -121,13 +121,13 @@ Service 重连时会尝试恢复订阅。恢复失败的原因可通过 `getLogS
 
 [设计决策与探活协议](../docs/adr/0013-mobile-listener-lifecycle.md)
 
-Rust 核心将回环监听器的生命周期与代理实例（缓存索引、磁盘锁、签名密钥与运行时）解耦：当监听已挂起、被标记需检查，或距离上次绑定/成功探活已满 30 秒时，取址 `playbackUrl` 会先通过随机实例令牌发起 `HEAD /__rpc_probe` 探活（250 ms 超时）；健康则继续复用原端口，失效或已挂起则自动热重建监听并分配新端口，无须重启代理实例。
+Rust 核心将回环监听器的生命周期与代理实例（缓存索引、磁盘锁、签名密钥与运行时）解耦：当监听已挂起、被标记需检查，或距离上次绑定/成功探活已满 30 秒时，取址 `playbackUrl` 会先通过随机 nonce（`X-Rpc-Probe`）发起 `HEAD /__rpc_probe` 挑战-响应探活（250 ms 超时）并校验实例 HMAC 签名；健康则继续复用原端口，失效或已挂起则自动热重建监听并分配新端口，无须重启代理实例。
 
 | 平台 | 生命周期接入 | 退后台行为 | 回前台与取址行为 |
 |---|---|---|---|
 | iOS CocoaPods | `RsProxyCacheClient.shared` 自动监听 `UIApplication` | 申请后台任务宽限，到期前挂起本地监听 | 结束宽限并探活/重建；`playbackUrl(for:)` 按需兜底 |
 | iOS C 接口 | 宿主按需在后台线程调用 C 函数 | 到期前调用 `rpc_suspend_listener()` | 调用 `rpc_resume_listener()` 或 `rpc_mark_listener_check_needed()` |
-| Android | `ProxyCacheClient` 自动注册进程级 `ForegroundMonitor`（`ComponentCallbacks2` + `ActivityLifecycleCallbacks`） | 不挂起 `:rsproxycache` 监听（保障后台下载与跨进程共享） | 回前台异步通知 Service 标记探活；30 秒闲置后自动探活 |
+| Android | `ProxyCacheClient` 自动注册进程级 `ForegroundMonitor`（`ComponentCallbacks2` + `ActivityLifecycleCallbacks`） | 不挂起 `:rsproxycache` 监听（保障后台下载与跨进程共享） | 标记前台代际，由下次 `playbackUrl()` 在同一 Service 工作任务内先标记后取址；30 秒闲置后自动探活 |
 | HarmonyOS | 在 UI/Ability 线程配对调用 `ProxyCache.attachLifecycle(context)` / `detachLifecycle()` | 申请 `requestSuspendDelay`，到期或申请失败时挂起本地监听 | 取消宽限并标记探活；`playbackUrl()` 按需重建端口 |
 
 监听器热重建后端口会发生变化，此前签发的旧代理播放地址随之失效。宿主在退后台恢复或重新起播时，应始终使用源地址重新调用 `playbackUrl` 获取最新代理播放地址。
@@ -187,7 +187,7 @@ SDK 通过显式 Intent 和 `BIND_AUTO_CREATE` 绑定 App 私有的 `:rsproxycac
 Media3 播放 HLS 需要加入与播放器版本一致的 `media3-exoplayer-hls`。如果源地址没有 `.m3u8` 后缀，使用 `MediaItem.Builder().setUri(address).setMimeType(MimeTypes.APPLICATION_M3U8)` 传给播放器。HLS 的子列表、分片和密钥如果来自其他域名，也需在启动时配置其源站白名单。
 
 在协程以外使用时，可在工作线程直接调用 `client.playbackUrl(sourceUrl)`。服务启动或签发地址失败时该方法抛出异常，HTTP 播放错误由播放器报告。
-Android 10（API 29）及以上版本在 SDK 后台线程处理 Service 绑定回调，重新连接通知仍在主线程交付。`ProxyCacheClient` 会自动监听宿主 `Application` 回到前台的生命周期并通知 `:rsproxycache` 标记监听探活（详见 [前后台生命周期与监听探活](#前后台生命周期与监听探活)）。
+Android 10（API 29）及以上版本在 SDK 后台线程处理 Service 绑定回调，重新连接通知仍在主线程交付。`ProxyCacheClient` 会自动监听宿主 `Application` 回到前台的生命周期并在下一次 `playbackUrl` 时同步触发 `:rsproxycache` 监听探活（详见 [前后台生命周期与监听探活](#前后台生命周期与监听探活)）。
 
 ### Media3 验收
 
